@@ -90,6 +90,14 @@ pub struct PinnedItem {
     pub created_at: DateTime<Utc>,
 }
 
+/// A partial edit of a pinned item. `None` leaves the field as it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PinPatch {
+    pub content: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub scope: Option<String>,
+}
+
 /// Reader/writer for the procedural pinned-list.
 ///
 /// Construction loads `pinned.jsonl` into the cache and starts the
@@ -273,6 +281,44 @@ impl ProceduralStore {
         *g = kept;
         self.stale.store(false, Ordering::SeqCst);
         Ok(true)
+    }
+
+    /// Look up one pinned item by id.
+    pub fn get(&self, id: MemoryId) -> Result<Option<PinnedItem>> {
+        Ok(self.list_where(|p| p.id == id)?.into_iter().next())
+    }
+
+    /// Apply `patch` to the pin with `id`; returns the pin as it was
+    /// before, or `None` if absent. Same atomic path as `unpin`
+    /// (re-read, temp-file + rename or whole-file AEAD rewrite). File
+    /// position, id and `created_at` are kept.
+    pub async fn edit(&self, id: MemoryId, patch: PinPatch) -> Result<Option<PinnedItem>> {
+        let _g = self.write_lock.lock().await;
+
+        let mut current = read_file(&self.path, self.aead.as_deref())?;
+        let Some(item) = current.iter_mut().find(|p| p.id == id) else {
+            return Ok(None);
+        };
+        let previous = item.clone();
+        if let Some(c) = patch.content {
+            item.content = c;
+        }
+        if let Some(t) = patch.tags {
+            item.tags = t;
+        }
+        if let Some(s) = patch.scope {
+            item.scope = s;
+        }
+        if *item != previous {
+            rewrite_file(&self.path, &current, self.aead.as_deref())?;
+        }
+        let mut g = self
+            .cache
+            .lock()
+            .map_err(|e| MnemeError::Storage(format!("procedural cache poisoned: {e}")))?;
+        *g = current;
+        self.stale.store(false, Ordering::SeqCst);
+        Ok(Some(previous))
     }
 
     /// Path to the on-disk JSONL, surfaced for diagnostics + the
@@ -468,6 +514,94 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         false
+    }
+
+    #[tokio::test]
+    async fn edit_keeps_id_created_at_and_position() {
+        let tmp = TempDir::new().unwrap();
+        let s = store(&tmp);
+        let a = s.pin("a".into(), vec![], "personal".into()).await.unwrap();
+        let b = s
+            .pin("b".into(), vec!["x".into()], "personal".into())
+            .await
+            .unwrap();
+        let c = s.pin("c".into(), vec![], "personal".into()).await.unwrap();
+        let before = s.get(b).unwrap().unwrap();
+        let prev = s
+            .edit(
+                b,
+                PinPatch {
+                    content: Some("b2".into()),
+                    tags: Some(vec!["y".into()]),
+                    scope: Some("work".into()),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prev, before);
+        let items = s.list(None).unwrap();
+        let ids: Vec<_> = items.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![a, b, c]);
+        assert_eq!(items[1].content, "b2");
+        assert_eq!(items[1].tags, vec!["y".to_string()]);
+        assert_eq!(items[1].scope, "work");
+        assert_eq!(items[1].created_at, before.created_at);
+    }
+
+    #[tokio::test]
+    async fn edit_absent_returns_none() {
+        let tmp = TempDir::new().unwrap();
+        let s = store(&tmp);
+        let r = s.edit(MemoryId::new(), PinPatch::default()).await.unwrap();
+        assert!(r.is_none());
+    }
+
+    #[tokio::test]
+    async fn edit_survives_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let id = {
+            let s = store(&tmp);
+            let id = s.pin("a".into(), vec![], "personal".into()).await.unwrap();
+            s.edit(
+                id,
+                PinPatch {
+                    content: Some("edited".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            id
+        };
+        let s = store(&tmp);
+        assert_eq!(s.get(id).unwrap().unwrap().content, "edited");
+    }
+
+    #[tokio::test]
+    async fn edit_in_encrypted_mode_round_trips() {
+        let tmp = TempDir::new().unwrap();
+        let dek = crate::crypto::Dek::generate().unwrap();
+        let aead = Arc::new(Aead::new(&dek));
+        let id = {
+            let s = ProceduralStore::open_with_crypto(tmp.path(), Some(Arc::clone(&aead))).unwrap();
+            let id = s
+                .pin("secret".into(), vec![], "personal".into())
+                .await
+                .unwrap();
+            s.edit(
+                id,
+                PinPatch {
+                    content: Some("edited".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            id
+        };
+        let s = ProceduralStore::open_with_crypto(tmp.path(), Some(aead)).unwrap();
+        assert_eq!(s.get(id).unwrap().unwrap().content, "edited");
     }
 
     #[tokio::test]

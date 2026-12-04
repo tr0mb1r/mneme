@@ -362,6 +362,7 @@ impl ToolRegistry {
         r.register(Arc::new(
             update::Update::new(Arc::clone(&semantic))
                 .with_episodic(Arc::clone(&episodic))
+                .with_procedural(Arc::clone(&procedural))
                 .with_max_chars(max_remember_chars)
                 .with_secret_guard(secrets),
         ));

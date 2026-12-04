@@ -18,6 +18,7 @@ use super::{Tool, ToolAnnotations, ToolDescriptor, ToolError, ToolResult, links}
 use crate::config::SecretsMode;
 use crate::ids::MemoryId;
 use crate::memory::episodic::EpisodicStore;
+use crate::memory::procedural::{PinPatch, ProceduralStore};
 use crate::memory::semantic::{MemoryStatus, SemanticStore, UpdatePatch};
 
 const DESCRIPTION: &str = "Edit an existing memory in place. Provide \
@@ -35,7 +36,10 @@ with `recall(include_archived: true)`, `export`, or `status: active`. \
 Pass `relations` to say this memory `refines` or `contradicts` an older \
 one (which then ranks below it in `recall`, still findable) or what it is \
 `evidence_for`; relations are added, never removed, by an update. \
-`provenance` and `source` record how the fact is known.";
+`provenance` and `source` record how the fact is known. \
+Also edits a pinned rule (from `pin`) in place: pass its id with \
+`content`, `tags` and/or `scope`; the id is kept, and the reply's \
+`_meta.previous` holds the old values. Other fields don't apply to pins.";
 
 pub struct Update {
     store: Arc<SemanticStore>,
@@ -48,6 +52,9 @@ pub struct Update {
     secrets: SecretsMode,
     /// For checking that an `evidence_for` id names a stored event.
     episodic: Option<Arc<EpisodicStore>>,
+    /// When set, an id that names a pinned rule (L0) is edited in
+    /// place instead of being looked up in the semantic store.
+    procedural: Option<Arc<ProceduralStore>>,
 }
 
 impl Update {
@@ -57,6 +64,7 @@ impl Update {
             max_chars: DEFAULT_MAX_CHARS,
             secrets: SecretsMode::default(),
             episodic: None,
+            procedural: None,
         }
     }
 
@@ -64,6 +72,72 @@ impl Update {
     pub fn with_episodic(mut self, episodic: Arc<EpisodicStore>) -> Self {
         self.episodic = Some(episodic);
         self
+    }
+
+    /// Attach the procedural store so `update` can edit pins.
+    pub fn with_procedural(mut self, procedural: Arc<ProceduralStore>) -> Self {
+        self.procedural = Some(procedural);
+        self
+    }
+
+    /// Edit a pinned rule in place. `content`, `tags` and `scope` are
+    /// already parsed (and `content` size/secret-checked) by `invoke`.
+    async fn update_pin(
+        &self,
+        proc: &ProceduralStore,
+        memory_id: MemoryId,
+        args: &Value,
+        patch: PinPatch,
+        content_tier: Option<(Tier, usize)>,
+        secret_advisory: Option<Value>,
+    ) -> Result<ToolResult, ToolError> {
+        const NOT_FOR_PINS: [&str; 7] = [
+            "kind",
+            "type",
+            "status",
+            "supersedes",
+            "relations",
+            "provenance",
+            "source",
+        ];
+        for field in NOT_FOR_PINS {
+            if args.get(field).is_some_and(|v| !v.is_null()) {
+                return Err(ToolError::InvalidArguments(format!(
+                    "`{field}` does not apply to a pinned rule (L0); a pin takes `content`, `tags` and `scope`"
+                )));
+            }
+        }
+        let content_changed = patch.content.is_some();
+        let prev = proc
+            .edit(memory_id, patch)
+            .await
+            .map_err(|e| ToolError::Internal(format!("update failed: {e}")))?;
+        let Some(prev) = prev else {
+            return Ok(secret_guard::attach_meta(
+                ToolResult::text(format!("no such memory {memory_id}")),
+                secret_advisory,
+            ));
+        };
+        let mut meta = match content_tier
+            .filter(|_| content_changed)
+            .and_then(|(tier, len)| size_tier::success_meta(tier, len, self.max_chars))
+        {
+            Some(Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        meta.insert("layer".into(), json!("procedural"));
+        meta.insert(
+            "previous".into(),
+            json!({
+                "content": prev.content,
+                "tags": prev.tags,
+                "scope": prev.scope,
+            }),
+        );
+        let result = ToolResult::text(format!("updated pin {memory_id}"))
+            .with_meta(Value::Object(meta))
+            .with_id(memory_id);
+        Ok(secret_guard::attach(result, secret_advisory, memory_id))
     }
 
     /// Override the over-limit ceiling. Mirrors `Remember::with_max_chars`.
@@ -232,6 +306,34 @@ impl Tool for Update {
                 ));
             }
         };
+
+        if let Some(proc) = &self.procedural
+            && proc
+                .get(memory_id)
+                .map_err(|e| ToolError::Internal(format!("update failed: {e}")))?
+                .is_some()
+        {
+            let scope = match scope {
+                Some(s) => {
+                    let s = s.trim().to_owned();
+                    if s.is_empty() {
+                        return Err(ToolError::InvalidArguments(
+                            "`scope` must not be empty".into(),
+                        ));
+                    }
+                    Some(s)
+                }
+                None => None,
+            };
+            let patch = PinPatch {
+                content: content.map(|c| c.trim().to_owned()),
+                tags,
+                scope,
+            };
+            return self
+                .update_pin(proc, memory_id, &args, patch, content_tier, secret_advisory)
+                .await;
+        }
 
         let supersedes = super::parse_supersedes(args.get("supersedes"))?;
         if supersedes.contains(&memory_id) {
@@ -808,5 +910,152 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, ToolError::InvalidArguments(_)));
         }
+    }
+
+    // ---- pins (L0) ----
+
+    fn text_of(res: &ToolResult) -> String {
+        let crate::mcp::tools::ContentBlock::Text(t) = &res.content[0];
+        t.clone()
+    }
+
+    async fn with_pin(
+        tmp: &TempDir,
+        mode: SecretsMode,
+    ) -> (Update, Arc<ProceduralStore>, MemoryId) {
+        let proc = Arc::new(ProceduralStore::open(tmp.path()).unwrap());
+        let id = proc
+            .pin("old rule".into(), vec!["a".into()], "personal".into())
+            .await
+            .unwrap();
+        let u = Update::new(store(tmp))
+            .with_procedural(Arc::clone(&proc))
+            .with_secret_guard(mode);
+        (u, proc, id)
+    }
+
+    #[tokio::test]
+    async fn update_edits_a_pin_in_place_and_returns_previous() {
+        let tmp = TempDir::new().unwrap();
+        let (u, proc, id) = with_pin(&tmp, SecretsMode::Reject).await;
+        let created = proc.get(id).unwrap().unwrap().created_at;
+        let res = u
+            .invoke(json!({
+                "id": id.to_string(),
+                "content": "  new rule  ",
+                "tags": ["b", "c"],
+                "scope": " work ",
+            }))
+            .await
+            .unwrap();
+        assert!(!res.is_error);
+        assert_eq!(text_of(&res), format!("updated pin {id}"));
+        let meta = res.meta.expect("meta");
+        assert_eq!(meta["layer"], "procedural");
+        assert_eq!(meta["id"], id.to_string());
+        assert_eq!(meta["previous"]["content"], "old rule");
+        assert_eq!(meta["previous"]["tags"], json!(["a"]));
+        assert_eq!(meta["previous"]["scope"], "personal");
+        let pin = proc.get(id).unwrap().unwrap();
+        assert_eq!(pin.content, "new rule");
+        assert_eq!(pin.tags, vec!["b".to_string(), "c".to_string()]);
+        assert_eq!(pin.scope, "work");
+        assert_eq!(pin.created_at, created);
+        assert_eq!(proc.list(None).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_pin_rejects_l4_only_fields() {
+        let tmp = TempDir::new().unwrap();
+        let (u, proc, id) = with_pin(&tmp, SecretsMode::Reject).await;
+        for (field, value) in [
+            ("kind", json!("fact")),
+            ("type", json!("fact")),
+            ("status", json!("archived")),
+            ("supersedes", json!(Ulid::new().to_string())),
+            (
+                "relations",
+                json!([{ "type": "refines", "id": Ulid::new().to_string() }]),
+            ),
+            ("provenance", json!("user_stated")),
+            ("source", json!("chat")),
+        ] {
+            let err = u
+                .invoke(json!({ "id": id.to_string(), "content": "x", field: value }))
+                .await
+                .unwrap_err();
+            let ToolError::InvalidArguments(m) = err else {
+                panic!("{field}: wrong error");
+            };
+            assert!(m.contains(field) && m.contains("pinned rule"), "{m}");
+        }
+        assert_eq!(proc.get(id).unwrap().unwrap().content, "old rule");
+    }
+
+    #[tokio::test]
+    async fn update_pin_blank_scope_is_invalid() {
+        let tmp = TempDir::new().unwrap();
+        let (u, proc, id) = with_pin(&tmp, SecretsMode::Reject).await;
+        let err = u
+            .invoke(json!({ "id": id.to_string(), "scope": "   " }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArguments(m) if m.contains("scope")));
+        assert_eq!(proc.get(id).unwrap().unwrap().scope, "personal");
+    }
+
+    #[tokio::test]
+    async fn update_pin_oversized_content_is_rejected_and_pin_unchanged() {
+        let tmp = TempDir::new().unwrap();
+        let (u, proc, id) = with_pin(&tmp, SecretsMode::Reject).await;
+        let u = u.with_max_chars(10);
+        let res = u
+            .invoke(json!({ "id": id.to_string(), "content": "x".repeat(50) }))
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert_eq!(proc.get(id).unwrap().unwrap().content, "old rule");
+    }
+
+    #[tokio::test]
+    async fn update_pin_flagged_secret_follows_guard_mode() {
+        let tmp = TempDir::new().unwrap();
+        let content = format!("key is {}", aws_key());
+        let (u, proc, id) = with_pin(&tmp, SecretsMode::Reject).await;
+        let res = u
+            .invoke(json!({ "id": id.to_string(), "content": content }))
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert_eq!(proc.get(id).unwrap().unwrap().content, "old rule");
+
+        let tmp = TempDir::new().unwrap();
+        let (u, proc, id) = with_pin(&tmp, SecretsMode::Warn).await;
+        let res = u
+            .invoke(json!({ "id": id.to_string(), "content": content }))
+            .await
+            .unwrap();
+        assert!(!res.is_error);
+        let meta = res.meta.as_ref().expect("meta");
+        assert_eq!(meta["secret_advisory"]["pattern"], "aws_access_key_id");
+        assert_eq!(meta["previous"]["content"], "old rule");
+        assert_eq!(proc.get(id).unwrap().unwrap().content, content);
+    }
+
+    #[tokio::test]
+    async fn update_without_procedural_store_keeps_old_behaviour() {
+        let tmp = TempDir::new().unwrap();
+        let proc = ProceduralStore::open(tmp.path()).unwrap();
+        let id = proc
+            .pin("rule".into(), vec![], "personal".into())
+            .await
+            .unwrap();
+        let u = Update::new(store(&tmp));
+        let res = u
+            .invoke(json!({ "id": id.to_string(), "content": "edited" }))
+            .await
+            .unwrap();
+        assert!(text_of(&res).starts_with("no such memory"));
+        assert_eq!(proc.get(id).unwrap().unwrap().content, "rule");
     }
 }
