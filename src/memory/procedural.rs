@@ -255,30 +255,21 @@ impl ProceduralStore {
         let _g = self.write_lock.lock().await;
 
         // Re-read from disk to avoid trusting a possibly-stale cache.
-        // External edits could have already removed the row.
-        let current = read_file(&self.path, self.aead.as_deref())?;
-        let mut found = false;
-        let kept: Vec<PinnedItem> = current
-            .into_iter()
-            .filter(|p| {
-                if p.id == id {
-                    found = true;
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
+        // External edits could have already removed the row. Only the
+        // target's line goes; comments and unparseable lines stay.
+        let text = read_text(&self.path, self.aead.as_deref())?;
+        let (new_text, found) =
+            edit_lines(&text, |item| item.id == id, |_| LineEdit::Remove, false);
         if !found {
             return Ok(false);
         }
 
-        rewrite_file(&self.path, &kept, self.aead.as_deref())?;
+        write_text(&self.path, &new_text, self.aead.as_deref())?;
         let mut g = self
             .cache
             .lock()
             .map_err(|e| MnemeError::Storage(format!("procedural cache poisoned: {e}")))?;
-        *g = kept;
+        *g = parse_text(&new_text, &self.path);
         self.stale.store(false, Ordering::SeqCst);
         Ok(true)
     }
@@ -295,30 +286,44 @@ impl ProceduralStore {
     pub async fn edit(&self, id: MemoryId, patch: PinPatch) -> Result<Option<PinnedItem>> {
         let _g = self.write_lock.lock().await;
 
-        let mut current = read_file(&self.path, self.aead.as_deref())?;
-        let Some(item) = current.iter_mut().find(|p| p.id == id) else {
+        let text = read_text(&self.path, self.aead.as_deref())?;
+        let mut previous = None;
+        let (new_text, found) = edit_lines(
+            &text,
+            |item| item.id == id,
+            |item| {
+                let mut next = item.clone();
+                if let Some(c) = &patch.content {
+                    next.content = c.clone();
+                }
+                if let Some(t) = &patch.tags {
+                    next.tags = t.clone();
+                }
+                if let Some(sc) = &patch.scope {
+                    next.scope = sc.clone();
+                }
+                previous = Some(item.clone());
+                if next == *item {
+                    LineEdit::Keep
+                } else {
+                    LineEdit::Replace(next)
+                }
+            },
+            true,
+        );
+        if !found {
             return Ok(None);
-        };
-        let previous = item.clone();
-        if let Some(c) = patch.content {
-            item.content = c;
         }
-        if let Some(t) = patch.tags {
-            item.tags = t;
-        }
-        if let Some(s) = patch.scope {
-            item.scope = s;
-        }
-        if *item != previous {
-            rewrite_file(&self.path, &current, self.aead.as_deref())?;
+        if new_text != text {
+            write_text(&self.path, &new_text, self.aead.as_deref())?;
         }
         let mut g = self
             .cache
             .lock()
             .map_err(|e| MnemeError::Storage(format!("procedural cache poisoned: {e}")))?;
-        *g = current;
+        *g = parse_text(&new_text, &self.path);
         self.stale.store(false, Ordering::SeqCst);
-        Ok(Some(previous))
+        Ok(previous)
     }
 
     /// Path to the on-disk JSONL, surfaced for diagnostics + the
@@ -330,52 +335,100 @@ impl ProceduralStore {
 
 // ---------- File I/O ----------
 
-fn read_file(path: &Path, aead: Option<&Aead>) -> Result<Vec<PinnedItem>> {
+/// The file's text, decrypted when `aead` is set; empty if missing.
+fn read_text(path: &Path, aead: Option<&Aead>) -> Result<String> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(e) => return Err(MnemeError::Io(e)),
     };
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(String::new());
     }
     let plaintext = match aead {
         Some(a) => a.open(AadDomain::Pinned, PINNED_AAD_POSITION, &bytes)?,
         None => bytes,
     };
-    let text = match std::str::from_utf8(&plaintext) {
-        Ok(s) => s,
+    String::from_utf8(plaintext)
+        .map_err(|e| MnemeError::Storage(format!("{}: not valid UTF-8: {e}", path.display())))
+}
+
+fn read_file(path: &Path, aead: Option<&Aead>) -> Result<Vec<PinnedItem>> {
+    Ok(parse_text(&read_text(path, aead)?, path))
+}
+
+/// Parse one line: `None` for blanks, `#` comments (honoured as user
+/// comments, keeping `pinned.jsonl` human-friendly) and anything that
+/// isn't a pinned item (logged).
+fn parse_line(line: &str, path: &Path, lineno: usize) -> Option<PinnedItem> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    match serde_json::from_str::<PinnedItem>(trimmed) {
+        Ok(item) => Some(item),
         Err(e) => {
-            return Err(MnemeError::Storage(format!(
-                "{}: not valid UTF-8: {e}",
-                path.display()
-            )));
-        }
-    };
-    let mut out = Vec::new();
-    for (lineno, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Lines starting with '#' are honoured as user comments, not
-        // an error — keeps `pinned.jsonl` truly human-friendly.
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        match serde_json::from_str::<PinnedItem>(trimmed) {
-            Ok(item) => out.push(item),
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    line = lineno + 1,
-                    error = %e,
-                    "skipping malformed pinned.jsonl line"
-                );
-            }
+            tracing::warn!(
+                path = %path.display(),
+                line = lineno,
+                error = %e,
+                "skipping malformed pinned.jsonl line"
+            );
+            None
         }
     }
-    Ok(out)
+}
+
+fn parse_text(text: &str, path: &Path) -> Vec<PinnedItem> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, l)| parse_line(l, path, i + 1))
+        .collect()
+}
+
+/// What to do with a matched line.
+enum LineEdit {
+    Remove,
+    Keep,
+    Replace(PinnedItem),
+}
+
+/// Rewrite `text` line by line. Each line that parses as an item
+/// matching `target` is handled as `change` says; every other line,
+/// comments and unparseable ones included, is copied verbatim. With
+/// `first_only` only the first match is touched. Returns the new text
+/// and whether anything matched.
+fn edit_lines(
+    text: &str,
+    target: impl Fn(&PinnedItem) -> bool,
+    mut change: impl FnMut(&PinnedItem) -> LineEdit,
+    first_only: bool,
+) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut found = false;
+    for line in text.split_inclusive('\n') {
+        let item = (!(first_only && found))
+            .then(|| parse_line(line, Path::new(""), 0))
+            .flatten()
+            .filter(|i| target(i));
+        let Some(item) = item else {
+            out.push_str(line);
+            continue;
+        };
+        found = true;
+        match change(&item) {
+            LineEdit::Remove => {}
+            LineEdit::Keep => out.push_str(line),
+            LineEdit::Replace(new) => match serde_json::to_string(&new) {
+                Ok(json) => {
+                    out.push_str(&json);
+                    out.push('\n');
+                }
+                Err(_) => out.push_str(line),
+            },
+        }
+    }
+    (out, found)
 }
 
 fn append_line(path: &Path, line: &str) -> Result<()> {
@@ -389,20 +442,31 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
 }
 
 fn rewrite_file(path: &Path, items: &[PinnedItem], aead: Option<&Aead>) -> Result<()> {
+    let mut text = String::new();
+    for it in items {
+        text.push_str(
+            &serde_json::to_string(it)
+                .map_err(|e| MnemeError::Storage(format!("encode pinned: {e}")))?,
+        );
+        text.push('\n');
+    }
+    write_text(path, &text, aead)
+}
+
+fn write_text(path: &Path, text: &str, aead: Option<&Aead>) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
 
-    // Encrypted path: build the whole JSONL in memory, seal it,
-    // then atomic-write via the file_envelope helper.
+    // Encrypted path: seal the whole text, then atomic-write via the
+    // file_envelope helper.
     if let Some(a) = aead {
-        let mut buf: Vec<u8> = Vec::new();
-        for it in items {
-            let line = serde_json::to_string(it)
-                .map_err(|e| MnemeError::Storage(format!("encode pinned: {e}")))?;
-            buf.extend_from_slice(line.as_bytes());
-            buf.push(b'\n');
-        }
-        return file_envelope::seal_to_path(path, AadDomain::Pinned, PINNED_AAD_POSITION, a, &buf);
+        return file_envelope::seal_to_path(
+            path,
+            AadDomain::Pinned,
+            PINNED_AAD_POSITION,
+            a,
+            text.as_bytes(),
+        );
     }
 
     // Plaintext path: atomic temp + rename, mirrors `snapshot::save`.
@@ -415,12 +479,7 @@ fn rewrite_file(path: &Path, items: &[PinnedItem], aead: Option<&Aead>) -> Resul
             .truncate(true)
             .write(true)
             .open(&tmp)?;
-        for it in items {
-            let line = serde_json::to_string(it)
-                .map_err(|e| MnemeError::Storage(format!("encode pinned: {e}")))?;
-            f.write_all(line.as_bytes())?;
-            f.write_all(b"\n")?;
-        }
+        f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
@@ -602,6 +661,75 @@ mod tests {
         };
         let s = ProceduralStore::open_with_crypto(tmp.path(), Some(aead)).unwrap();
         assert_eq!(s.get(id).unwrap().unwrap().content, "edited");
+    }
+
+    /// Seed a file with a comment, a malformed line, two items and a
+    /// trailing comment; returns the store and the two ids.
+    fn seed_with_extras(
+        tmp: &TempDir,
+        aead: Option<Arc<Aead>>,
+    ) -> (ProceduralStore, MemoryId, MemoryId, String, String) {
+        let path = tmp.path().join("procedural").join(PINNED_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mk = |c: &str| PinnedItem {
+            id: MemoryId::new(),
+            content: c.into(),
+            tags: vec![],
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        let (a, b) = (mk("a"), mk("b"));
+        let body = format!(
+            "# my note\n{}\n{{not json\n   \n{}\n# trailing",
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap()
+        );
+        write_text(&path, &body, aead.as_deref()).unwrap();
+        let s = ProceduralStore::open_with_crypto(tmp.path(), aead).unwrap();
+        (s, a.id, b.id, body, path.display().to_string())
+    }
+
+    #[tokio::test]
+    async fn edit_and_unpin_keep_comments_and_malformed_lines() {
+        for encrypted in [false, true] {
+            let aead =
+                encrypted.then(|| Arc::new(Aead::new(&crate::crypto::Dek::generate().unwrap())));
+            let tmp = TempDir::new().unwrap();
+            let (s, a, b, body, path) = seed_with_extras(&tmp, aead.clone());
+            let path = std::path::PathBuf::from(path);
+            s.edit(
+                a,
+                PinPatch {
+                    content: Some("a2".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let text = read_text(&path, aead.as_deref()).unwrap();
+            assert_ne!(text, body);
+            for keep in ["# my note\n", "{not json\n", "   \n", "\n# trailing"] {
+                assert!(
+                    text.contains(keep),
+                    "{encrypted}: lost {keep:?} in {text:?}"
+                );
+            }
+            assert_eq!(s.get(a).unwrap().unwrap().content, "a2");
+            assert_eq!(s.get(b).unwrap().unwrap().content, "b");
+
+            assert!(s.unpin(a).await.unwrap());
+            let text = read_text(&path, aead.as_deref()).unwrap();
+            for keep in ["# my note\n", "{not json\n", "   \n", "\n# trailing"] {
+                assert!(
+                    text.contains(keep),
+                    "{encrypted}: lost {keep:?} in {text:?}"
+                );
+            }
+            assert!(!text.contains("a2"));
+            assert!(text.contains(&b.to_string()));
+            assert_eq!(s.list(None).unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]

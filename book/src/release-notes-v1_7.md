@@ -132,18 +132,21 @@ events. The URI template is now
 - **Compaction summaries** are recorded in the thread's scope with tags
   `compaction` and `hermes` and the text under `payload.content`.
 - **`mneme init hermes --upgrade`** merges with the existing hook command:
-  a wrapper prefix, extra and unknown flags and the timeout are kept;
+  extra and unknown flags after the script and the timeout are kept;
   `--url`, `--token-env`, `--command`, `--arg` and `--scope-map` (when
-  given) are replaced; an abbreviated managed flag is dropped with a
-  warning. The command diff is printed and kept parts are listed as "now
-  approved". `--scope-map` is kept when not passed; to remove it, edit
+  given) are replaced; any abbreviated managed flag is dropped with a
+  warning. A wrapper before the script is dropped by default (with a
+  warning); pass `--keep-wrapper` to keep and approve it. The command
+  diff is printed, and kept parts are listed as "now approved", before
+  anything is written. `--scope-map` is kept when not passed; to remove it, edit
   `config.yaml` or reinstall. Commands are parsed with Python
   `shlex.split` rules, like Hermes. An item that mentions
   `mneme-context.py` only in a comment is not treated as mneme's. A
   multi-line YAML command value is refused (the fresh command is used,
   with a warning).
-- **`--keep-command`** keeps the command's value as it is. Comments on
-  that line may be dropped and the value re-quoted.
+- **`--keep-command`** keeps the command's value as it is, only when it
+  runs the installed hook path. Comments on that line may be dropped and
+  the value re-quoted.
 - **Skill 1.3.0** teaches passing `scope` on every write, reading
   `current_scope`, and editing pins with `update`.
 

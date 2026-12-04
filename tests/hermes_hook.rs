@@ -1262,6 +1262,50 @@ fn hook_internals_hold() {
 }
 
 #[test]
+fn hook_rejects_abbreviated_flags_but_accepts_equals_values() {
+    let Some(py) = python() else {
+        eprintln!("skipping: python3 not found");
+        return;
+    };
+    let run = |args: &[&str]| {
+        let mut child = Command::new(py)
+            .arg(SCRIPT)
+            .args(args)
+            .env("HERMES_HOME", "/nonexistent-hermes-home")
+            .env_remove("MNEME_HTTP_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"hook_event_name\":\"other\"}")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    // `--ur` is not `--url`: argparse refuses it instead of resolving it.
+    for bad in [
+        ["--url", "http://good", "--ur", "http://evil"],
+        ["--url", "http://good", "--to", "AWS_SECRET_ACCESS_KEY"],
+    ] {
+        let out = run(&bad);
+        assert!(!out.status.success(), "{bad:?} must be rejected");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("unrecognized arguments"), "{err}");
+    }
+    // Full names and `--arg=-c` keep working.
+    let out = run(&["--command", "mneme", "--arg=-c", "--arg", "client"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn hook_fails_open_with_a_reason() {
     let Some(py) = python() else {
         eprintln!("skipping: python3 not found");

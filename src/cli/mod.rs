@@ -100,6 +100,9 @@ pub enum Command {
         /// still refreshed).
         #[arg(long)]
         keep_command: bool,
+        /// hermes only: keep a wrapper command found before the hook script on install/upgrade, and approve it.
+        #[arg(long)]
+        keep_wrapper: bool,
     },
     /// Start the MCP server (stdio). Right pick when the host
     /// (Claude Desktop, Cursor, etc.) spawns mneme directly as a
@@ -273,6 +276,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             no_hook,
             scope_map,
             keep_command,
+            keep_wrapper,
         } => init::execute(
             agent,
             upgrade,
@@ -285,6 +289,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                 no_hook,
                 scope_map,
                 keep_command,
+                keep_wrapper,
             },
         ),
         Command::Run => run::execute(),

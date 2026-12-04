@@ -937,7 +937,12 @@ def render(context_json, reason, max_chars):
 
 def main():
     started = time.monotonic()
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n", 1)[0],
+        # No prefix matching: `mneme init` only treats exact flag names
+        # as its own, so `--ur` must not quietly mean `--url`.
+        allow_abbrev=False,
+    )
     parser.add_argument("--url")
     parser.add_argument("--token-env", default="MNEME_HTTP_TOKEN")
     parser.add_argument("--command")

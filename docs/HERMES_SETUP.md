@@ -471,18 +471,23 @@ Since 1.7, `mneme init hermes --upgrade` (and a plain install over an
 existing one) merges with the hook command already in `config.yaml`
 instead of rewriting it:
 
-- **Kept:** a wrapper in front of the script, flags mneme does not manage
+- **Kept:** flags after the script that mneme does not manage
   (`--max-chars`, `--scope-key`, `--shared-scope`, `--default-scope`, and
   any unknown flag), and the item's `timeout`.
+- **Dropped by default: a wrapper** in front of the script (`env ...`,
+  `sudo ...`). It is a new trust decision, so it is only kept, and
+  approved, with `--keep-wrapper`; otherwise a warning names it and says
+  "pass --keep-wrapper to keep it".
 - **Replaced:** the flags mneme manages: `--url`, `--token-env`,
-  `--command`, `--arg`, and `--scope-map` when you pass it. An
-  abbreviated form of a managed flag (argparse accepts `--tok`) is dropped
-  with a warning rather than guessed at.
+  `--command`, `--arg`, and `--scope-map` when you pass it. Any
+  abbreviation of a managed flag (`--ur`, `--tok`) is dropped, with its
+  value, and named in a warning. The hook itself refuses abbreviated
+  flags (`allow_abbrev=False`).
 - **`--scope-map` is kept when you do not pass it.** To remove it, edit
   `config.yaml` or reinstall (`--no-hook`, then install again).
 - **Shown:** the old and new command are printed as a diff, and the parts
-  kept from your command are listed as "now approved": the allowlist
-  entry covers exactly the command written, wrapper included.
+  kept from your command are listed as "now approved", before anything is
+  written: the allowlist entry covers exactly the command written.
 - **Parsing** follows Python's `shlex.split`, the same as Hermes. An item
   that mentions `mneme-context.py` only in a comment is not treated as
   mneme's. A command value that spans several YAML lines is refused: the
@@ -490,7 +495,10 @@ instead of rewriting it:
 
 `--keep-command` goes further and leaves the command's value exactly as
 it is; the script and its approval are still refreshed. Comments on that
-line may be dropped and the value may be re-quoted.
+line may be dropped and the value may be re-quoted. It only applies when
+the command runs the installed hook path
+(`<hermes home>/agent-hooks/mneme-context.py`); a `mneme-context.py` at
+any other path is left alone and nothing is approved.
 
 ### Reading `mneme://context` yourself
 
