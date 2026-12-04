@@ -1,6 +1,7 @@
 # v1.6 release notes
 
-> **Status: unreleased.** Previous: v1.5.0 (2026-10-12).
+> **Status: v1.6.0 shipped 2026-11-15.**
+> Previous: v1.5.0 (2026-10-12).
 
 v1.6.0 is **the recall-quality release**. It is one release carrying
 what was planned as three (the 1.5.2 fixes, searchable events and the

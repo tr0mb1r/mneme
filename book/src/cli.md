@@ -175,7 +175,7 @@ standalone service with its own lifecycle.
 | `mneme inspect --query <text>` | Boot the live embedder, run a `recall` against the on-disk HNSW (snapshot + WAL replay), and print the top-N hits as JSON. Both inspect modes refuse while the lockfile is held — stop the server first. Exactly one of `<ULID>` / `--query` is required. |
 | `mneme export [--scope <s>] [--format json\|ndjson] [--include-cold]` | Dump every memory across all three layers. `--format json` (default) is a single pretty-printed object with `procedural` / `episodic` / `semantic` keys. `--format ndjson` emits one row per line, each tagged with a `layer` key. `--scope <s>` filters all three layers by scope. Episodic rows come from the hot and warm tiers, newest first, each with a `tier` key (before 1.5.2 warm rows were left out); the cold archive is included only with `--include-cold` (rows tagged `"tier": "cold"`); `mneme backup` is still the complete, restorable copy. There is no import command: `backup` / `restore` is the round trip. Reads disk directly — no server needed; refuses while the lockfile is held. |
 
-| `mneme eval <questions.jsonl> [--tag <t>] [--out-dir <d>] [--data-dir <d>] [--daemon] [--gate-mode <m>] [--min-… / --max-…]` | **Measure recall and auto-context quality** against questions with known answers, without changing the store. Writes `metrics-<tag>.json` and `summary-<tag>.md`. See [Evaluating recall quality](#evaluating-recall-quality). |
+| `mneme eval <questions.jsonl> [--tag <t>] [--out-dir <d>] [--data-dir <d>] [--daemon] [--layers <l>] [--limit <n>] [--no-context] [--gate-mode <m>] [--min-… / --max-…]` | **Measure recall and auto-context quality** against questions with known answers, without changing the store. Writes `metrics-<tag>.json` and `summary-<tag>.md`. See [Evaluating recall quality](#evaluating-recall-quality). |
 
 ### Archive
 
@@ -236,6 +236,9 @@ are skipped. Only `id` and `question` are required.
 (semantic; and semantic + episodic when the server's `recall` has a
 `layers` argument, which `--layers auto` detects from the tool schema).
 Then one `mneme://context?q=<question>` read per question.
+`--limit <n>` sets how many rows each `recall` asks for (default 10;
+MRR is computed over that many). `--no-context` skips the context reads;
+the context metrics are then `null` in `metrics-<tag>.json`.
 
 | Metric | Definition |
 |---|---|

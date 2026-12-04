@@ -81,7 +81,7 @@ Then run `/reload-mcp` in Hermes, or restart the gateway.
 mneme runs as its own service with `mneme serve`, speaking MCP over
 Streamable HTTP on port 7878 of the private Compose network. Hermes
 connects to `http://mneme:7878/mcp` with a bearer token. A ready-made
-stack lives in [`deploy/compose/hermes/`](../deploy/compose/hermes/).
+stack lives in [`deploy/compose/hermes/`](https://github.com/tr0mb1r/mneme/tree/main/deploy/compose/hermes).
 
 ```sh
 cd deploy/compose/hermes
@@ -209,7 +209,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v ~/.hermes:/hermes mneme \
 
 > For what mneme adds on top of Hermes' built-in memory, and a
 > checklist for verifying your setup, see
-> [`HERMES_WITH_MNEME.md`](HERMES_WITH_MNEME.md).
+> [Hermes with mneme](https://tr0mb1r.github.io/mneme/hermes-with-mneme.html).
 
 Three places can hold what an agent knows. The `mneme` skill tells the
 agent the same split.
@@ -640,7 +640,7 @@ deployment these rows were about 70% of the episodic layer. From 1.7:
 Containers have no OS keyring. If you enable encryption (`mneme encrypt`),
 pass the recovery phrase as `MNEME_RECOVERY_PHRASE` to the mneme
 container, ideally from a Compose secret, so the store unlocks at boot.
-See [Encryption at rest](../book/src/encryption.md).
+See [Encryption at rest](https://tr0mb1r.github.io/mneme/encryption.html).
 
 ---
 
@@ -675,7 +675,7 @@ See [Encryption at rest](../book/src/encryption.md).
   against `thresholds.hot_to_warm_days`, and `next_promotion_in_days`
   counting down to the first promotion. If `hot_eligible_for_warm` is
   above zero and nothing moves, the pass hasn't found a quiet window; see
-  [Memory layers](MEMORY_LAYERS.md#4-l3-episodic--recent-events-and-turn-checkpoints).
+  [Memory layers](https://tr0mb1r.github.io/mneme/memory-layers.html#4-l3-episodic--recent-events-and-turn-checkpoints).
 - **A write fails with `secret_detected`.** The content matched a
   credential format (the error names the pattern and offset). Store a
   pointer to the secret instead. If it is a false positive, set
