@@ -221,7 +221,7 @@ pub fn list_item_field(
     let items = sequence_items(&doc, child_line, end);
     let Some(&(from, to)) = items
         .iter()
-        .find(|(a, b)| doc.lines[*a..*b].iter().any(|l| l.contains(marker)))
+        .find(|(a, b)| doc.lines[*a..*b].iter().any(|l| has_marker(l, marker)))
     else {
         return Ok(None);
     };
@@ -247,10 +247,27 @@ pub fn list_item_field(
             continue;
         };
         if let Some(rest) = strip_key(content, field) {
+            // A deeper-indented line after the field continues the value
+            // (YAML folds it in); we don't read those.
+            if doc.lines[from + n + 1..to]
+                .iter()
+                .find(|l| is_significant(l))
+                .is_some_and(|l| indent_of(l) > field_indent)
+            {
+                return Err(YamlEditError::Unsupported(
+                    "a value that continues on the next line".into(),
+                ));
+            }
             return parse_scalar(rest).map(Some);
         }
     }
     Ok(None)
+}
+
+/// Whether `marker` appears in the code part of `line`, not only in a
+/// trailing comment.
+fn has_marker(line: &str, marker: &str) -> bool {
+    split_comment(line.trim_start()).0.contains(marker)
 }
 
 /// A YAML scalar written inline after `key:`. See [`list_item_field`].
@@ -367,7 +384,7 @@ pub fn remove_list_item(
     let items = sequence_items(&doc, child_line, end);
     let Some(&(mut from, to)) = items
         .iter()
-        .find(|(a, b)| doc.lines[*a..*b].iter().any(|l| l.contains(marker)))
+        .find(|(a, b)| doc.lines[*a..*b].iter().any(|l| has_marker(l, marker)))
     else {
         return Ok(input.to_owned());
     };
@@ -458,7 +475,9 @@ pub fn quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -1064,6 +1083,39 @@ hooks_auto_accept: false
     }
 
     #[test]
+    fn list_item_field_rejects_multi_line_plain_scalars() {
+        let input = "hooks:\n  pre_llm_call:\n    - command: /h/agent-hooks/mneme-context.py --a\n        --more stuff\n      timeout: 20\n";
+        assert!(matches!(
+            field(input, "command"),
+            Err(YamlEditError::Unsupported(_))
+        ));
+        assert_eq!(field(input, "timeout").unwrap().unwrap(), "20");
+    }
+
+    #[test]
+    fn a_marker_only_in_a_comment_does_not_identify_our_item() {
+        let input = "hooks:\n  pre_llm_call:\n    - command: evil.sh --pwn # agent-hooks/mneme-context.py\n    - command: /h/agent-hooks/mneme-context.py ok\n";
+        assert_eq!(
+            field(input, "command").unwrap().unwrap(),
+            "/h/agent-hooks/mneme-context.py ok"
+        );
+        let only =
+            "hooks:\n  pre_llm_call:\n    - command: evil.sh # agent-hooks/mneme-context.py\n";
+        assert_eq!(field(only, "command").unwrap(), None);
+        assert_eq!(
+            remove_list_item(only, "hooks", "pre_llm_call", MARK).unwrap(),
+            only
+        );
+    }
+
+    #[test]
+    fn quote_escapes_unicode_line_separators() {
+        let q = quote("a\u{2028}b\u{2029}c");
+        assert_eq!(q, "\"a\\u2028b\\u2029c\"");
+        assert_eq!(parse_scalar(&q).unwrap(), "a\u{2028}b\u{2029}c");
+    }
+
+    #[test]
     fn list_item_field_rejects_block_scalars() {
         for v in [
             "|\n        /h/agent-hooks/mneme-context.py",
@@ -1074,7 +1126,7 @@ hooks_auto_accept: false
             "\"a\" junk",
         ] {
             let input = format!(
-                "hooks:\n  pre_llm_call:\n    - command: {v}\n      timeout: 20 # agent-hooks/mneme-context.py\n"
+                "hooks:\n  pre_llm_call:\n    - command: {v}\n      name: agent-hooks/mneme-context.py\n"
             );
             assert!(
                 matches!(field(&input, "command"), Err(YamlEditError::Unsupported(_))),

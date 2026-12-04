@@ -94,8 +94,10 @@ pub enum Command {
         /// file need not exist yet. Needs a mneme 1.6 server.
         #[arg(long, value_name = "FILE", conflicts_with = "no_hook")]
         scope_map: Option<PathBuf>,
-        /// hermes only: leave an existing hook command exactly as it is on
-        /// install/upgrade (the script and its approval are still refreshed).
+        /// hermes only: keep an existing hook command's value exactly as it
+        /// is on install/upgrade (comments on that line may be dropped and
+        /// the value may be re-quoted; the script and its approval are
+        /// still refreshed).
         #[arg(long)]
         keep_command: bool,
     },

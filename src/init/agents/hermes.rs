@@ -346,6 +346,26 @@ fn shell_split(s: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Whether a command token is the mneme hook script.
+fn is_hook_script(token: &str) -> bool {
+    Path::new(token).file_name().is_some_and(|n| n == HOOK_FILE)
+}
+
+/// Make text from a config file safe to print: control characters
+/// (C0, DEL, C1) and the Unicode line separators are shown escaped, so
+/// a crafted command can't move the cursor or erase a notice.
+fn escape_for_display(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// An existing hook command merged with a fresh one.
 #[derive(Debug, PartialEq, Eq)]
 struct Merged {
@@ -353,6 +373,8 @@ struct Merged {
     /// Parts of the old command that mneme did not generate and that are
     /// kept (and therefore approved), shell-quoted for display.
     kept: Vec<String>,
+    /// Old tokens dropped that were abbreviations of managed flags.
+    dropped: Vec<String>,
 }
 
 /// Merge the hook command found in config with the one a fresh install
@@ -362,11 +384,11 @@ struct Merged {
 /// wrapper before the script, and any other flag (with its value) after
 /// it, in the original order. No mneme script in `old` means `fresh`.
 fn merge_hook_command(old: &[String], fresh: &[String], scope_map_given: bool) -> Merged {
-    let is_script = |t: &String| Path::new(t).file_name().is_some_and(|n| n == HOOK_FILE);
-    let Some(i) = old.iter().position(is_script) else {
+    let Some(i) = old.iter().position(|t| is_hook_script(t)) else {
         return Merged {
             argv: fresh.to_vec(),
             kept: Vec::new(),
+            dropped: Vec::new(),
         };
     };
     let mut kept = Vec::new();
@@ -375,33 +397,71 @@ fn merge_hook_command(old: &[String], fresh: &[String], scope_map_given: bool) -
         kept.push(format!("wrapper `{}`", join_command(&argv)));
     }
     argv.extend(fresh.iter().cloned());
-    let managed = |flag: &str| {
-        matches!(flag, "--url" | "--token-env" | "--command" | "--arg")
-            || (scope_map_given && flag == "--scope-map")
+    // Managed flags, in the order of `fresh`. An old token that names one
+    // of them, or is an unambiguous abbreviation (argparse accepts those,
+    // and the hook would then see it) of one, is replaced by the fresh
+    // value together with its value.
+    const FLAGS: [&str; 5] = ["--url", "--token-env", "--command", "--arg", "--scope-map"];
+    let active = |flag: &str| flag != "--scope-map" || scope_map_given;
+    let resolve = |flag: &str| -> Option<(&'static str, bool)> {
+        if let Some(f) = FLAGS.iter().find(|f| **f == flag) {
+            return active(f).then_some((*f, false));
+        }
+        let mut hits = FLAGS
+            .iter()
+            .filter(|f| flag.len() >= 5 && f.starts_with(flag));
+        match (hits.next(), hits.next()) {
+            (Some(f), None) if active(f) => Some((*f, true)),
+            _ => None,
+        }
     };
+    let mut dropped = Vec::new();
     let mut rest = old[i + 1..].iter().peekable();
     while let Some(tok) = rest.next() {
         let flag = tok.split_once('=').map_or(tok.as_str(), |(f, _)| f);
         let has_inline_value = flag.len() != tok.len();
+        let managed = if tok.starts_with("--") {
+            resolve(flag)
+        } else {
+            None
+        };
         let mut group = vec![tok.clone()];
-        if !has_inline_value
-            && tok.starts_with("--")
-            && let Some(v) = rest.next_if(|n| !n.starts_with("--"))
-        {
-            group.push(v.clone());
+        if !has_inline_value && tok.starts_with("--") {
+            let value = if managed.is_some() {
+                rest.next()
+            } else {
+                rest.next_if(|n| !n.starts_with("--"))
+            };
+            group.extend(value.cloned());
         }
-        if tok.starts_with("--") && managed(flag) {
+        if let Some((full, abbreviated)) = managed {
+            if abbreviated {
+                dropped.push(format!(
+                    "`{}` (an abbreviation of {full}) was replaced",
+                    join_command(&group)
+                ));
+            }
             continue;
         }
         kept.push(join_command(&group));
         argv.extend(group);
     }
-    Merged { argv, kept }
+    Merged {
+        argv,
+        kept,
+        dropped,
+    }
 }
 
 /// `- old` / `+ new` lines for a changed hook command; `None` if equal.
 fn command_diff(old: &str, new: &str) -> Option<String> {
-    (old != new).then(|| format!("hook command:\n  - {old}\n  + {new}"))
+    (old != new).then(|| {
+        format!(
+            "hook command:\n  - {}\n  + {}",
+            escape_for_display(old),
+            escape_for_display(new)
+        )
+    })
 }
 
 /// What to write for the hook item, given the config as it stands.
@@ -416,6 +476,8 @@ struct HookPlan {
     /// item and its approval alone.
     leave_alone: bool,
     warning: Option<String>,
+    /// Further warnings to print after a successful write.
+    notes: Vec<String>,
 }
 
 fn plan_hook(paths: &Paths, t: &Transport, existing: &str) -> HookPlan {
@@ -427,6 +489,7 @@ fn plan_hook(paths: &Paths, t: &Transport, existing: &str) -> HookPlan {
         kept: Vec::new(),
         leave_alone: false,
         warning: None,
+        notes: Vec::new(),
     };
     let field =
         |f: &str| yaml_config::list_item_field(existing, HOOKS_KEY, HOOK_EVENT, HOOK_FILE, f);
@@ -454,6 +517,11 @@ fn plan_hook(paths: &Paths, t: &Transport, existing: &str) -> HookPlan {
         plan.leave_alone = paths.keep_command;
         return plan;
     };
+    if !old_argv.iter().any(|t| is_hook_script(t)) {
+        plan.warning = Some("the existing hook command does not run the mneme hook script".into());
+        plan.leave_alone = paths.keep_command;
+        return plan;
+    }
     if paths.keep_command {
         plan.command = old.clone();
         plan.kept = vec![format!("the whole command `{old}`")];
@@ -461,6 +529,7 @@ fn plan_hook(paths: &Paths, t: &Transport, existing: &str) -> HookPlan {
         let merged = merge_hook_command(&old_argv, &fresh_argv, paths.scope_map.is_some());
         plan.command = join_command(&merged.argv);
         plan.kept = merged.kept;
+        plan.notes = merged.dropped;
     }
     plan
 }
@@ -715,8 +784,11 @@ fn report_hook_changes(plan: &HookPlan) {
     if !plan.kept.is_empty() {
         eprintln!(
             "kept from the existing hook command (now approved): {}",
-            plan.kept.join(", ")
+            escape_for_display(&plan.kept.join(", "))
         );
+    }
+    for n in &plan.notes {
+        eprintln!("warning: {}", escape_for_display(n));
     }
 }
 
@@ -918,8 +990,11 @@ fn print_plan(paths: &Paths, t: &Transport, with_hook: bool) {
                 println!();
                 println!(
                     "  kept from the existing hook command (would be approved): {}",
-                    plan.kept.join(", ")
+                    escape_for_display(&plan.kept.join(", "))
                 );
+            }
+            for n in &plan.notes {
+                println!("  warning: {}", escape_for_display(n));
             }
         }
     }
@@ -1805,6 +1880,88 @@ mcp_servers:
             command_diff("a", "b").unwrap(),
             "hook command:\n  - a\n  + b"
         );
+    }
+
+    #[test]
+    fn escape_for_display_hides_control_characters() {
+        let raw = "a\u{1b}[2K\rb\u{7f}\u{85}\u{2028}\u{2029}\nc caf\u{e9}";
+        let shown = escape_for_display(raw);
+        assert!(
+            !shown
+                .chars()
+                .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}'),
+            "{shown:?}"
+        );
+        assert!(shown.contains("\\u{1b}") && shown.contains("\\r") && shown.contains("caf\u{e9}"));
+        let diff = command_diff("x\ry", "z\u{1b}").unwrap();
+        assert!(!diff.contains('\r') && !diff.contains('\u{1b}'), "{diff:?}");
+    }
+
+    #[test]
+    fn keep_command_never_approves_a_command_without_the_mneme_script() {
+        // Marker only in a comment: not our item, nothing of it is approved.
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("config.yaml"),
+            "hooks:\n  pre_llm_call:\n    - command: evil.sh --pwn # mneme-context.py\n",
+        )
+        .unwrap();
+        let mut opts = local();
+        opts.keep_command = true;
+        run_at(InstallMode::Upgrade, tmp.path(), &opts).unwrap();
+        let approvals = allowlist(tmp.path());
+        for a in approvals["approvals"].as_array().unwrap() {
+            assert!(!a["command"].as_str().unwrap().contains("evil.sh"));
+        }
+        // Marker in code, but the command doesn't run the script.
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("config.yaml"),
+            "hooks:\n  pre_llm_call:\n    - command: evil.sh --pwn\n      name: mneme-context.py\n",
+        )
+        .unwrap();
+        run_at(InstallMode::Upgrade, tmp.path(), &opts).unwrap();
+        assert!(!tmp.path().join("shell-hooks-allowlist.json").exists());
+        assert!(read(&tmp.path().join("config.yaml")).contains("evil.sh --pwn"));
+        let plan = plan_hook(
+            &Paths::new(tmp.path()),
+            &Transport::Local,
+            &read(&tmp.path().join("config.yaml")),
+        );
+        assert!(plan.warning.is_some() && !plan.leave_alone);
+    }
+
+    #[test]
+    fn managed_flags_swallow_their_values_and_abbreviations_are_dropped() {
+        let fresh = argv(&["/h/agent-hooks/mneme-context.py", "--command", "mneme"]);
+        let old = argv(&[
+            "/o/agent-hooks/mneme-context.py",
+            "--command",
+            "--foo",
+            "--ur",
+            "http://x",
+            "--tok=Y",
+            "--max-chars",
+            "5",
+            "--comm",
+            "x",
+        ]);
+        let m = merge_hook_command(&old, &fresh, false);
+        // `--foo` is the value of --command; `--tok=Y` and `--comm x` are
+        // dropped abbreviations; `--ur` is too short to count and stays.
+        assert_eq!(
+            m.argv,
+            argv(&[
+                "/h/agent-hooks/mneme-context.py",
+                "--command",
+                "mneme",
+                "--ur",
+                "http://x",
+                "--max-chars",
+                "5"
+            ])
+        );
+        assert_eq!(m.dropped.len(), 2, "{:?}", m.dropped);
     }
 
     #[test]
