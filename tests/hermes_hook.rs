@@ -1231,6 +1231,10 @@ assert text.count("\n- 20") >= hook.EPISODIC_MIN_ITEMS, text
 # An entry that exists but names an unusable scope is not "unmapped".
 bad_map = {"42": "a,b"}
 assert hook.has_entry(p, bad_map) and not hook.has_entry(p, {"7": "x"})
+# Only the reported thread id counts: a bad entry for another key's value
+# must not make the note name the wrong thread.
+two = {"extra": {"thread_id": "t9"}, "session_id": "s1"}
+assert not hook.has_entry(two, {"s1": "a,b"})
 assert hook.resolve_scope(p, bad_map, None, "g") == ("g", "42")
 assert "maps to an invalid scope" in hook.unmapped_note("42", "/m.json", "g", None, True)
 

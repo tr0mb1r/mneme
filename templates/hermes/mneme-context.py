@@ -716,13 +716,15 @@ def scope_table(scope_map):
 
 
 def has_entry(payload, scope_map, key=None):
-    """Whether the map has an entry for this conversation (a usable scope
-    or not)."""
+    """Whether the map has an entry (a usable scope or not) for the thread
+    id this conversation is reported under: the first key that has a
+    value, as in the unmapped-thread note."""
     table = scope_table(scope_map)
-    return any(
-        (thread := lookup(payload, path)) is not None and thread in table
-        for path in ((key,) if key else SCOPE_KEYS)
-    )
+    for path in (key,) if key else SCOPE_KEYS:
+        thread = lookup(payload, path)
+        if thread is not None:
+            return thread in table
+    return False
 
 
 def resolve_scope(payload, scope_map, key=None, default_scope=None):
@@ -840,9 +842,10 @@ def render(context_json, reason, max_chars):
     # balance, so a long event list cannot push out every memory (nor the
     # reverse): events go first only while they exceed their share and
     # there are more than EPISODIC_MIN_ITEMS of them; memories (lowest
-    # ranked first) go down to SEMANTIC_MIN_ITEMS; then the minimums are
-    # eaten into, events before memories, until one memory is left.
-    # Clipping what remains comes after.
+    # ranked first) go down to SEMANTIC_MIN_ITEMS. Below the minimums,
+    # what remains is clipped first; then items go from whichever layer
+    # holds more text, so one event survives while two or more memories
+    # remain (phases 1-3 below).
     def drop_oldest_event(evs):
         oldest = min(range(len(evs)), key=lambda i: str(evs[i][0].get("created_at", "")))
         return evs[:oldest] + evs[oldest + 1:]
