@@ -16,6 +16,11 @@ ignore = [
     # macro graph; no known security vulnerability. Same revisit
     # criterion as above.
     "RUSTSEC-2024-0436",
+    # `chrono` is unmaintained (no vulnerability; all versions affected,
+    # no upgrade path). mneme uses it for timestamps throughout, and
+    # `file-rotate` depends on it too. Revisit with a move to `jiff` or
+    # `time` once file-rotate (or a replacement) drops it.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
