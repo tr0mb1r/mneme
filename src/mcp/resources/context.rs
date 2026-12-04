@@ -19,6 +19,12 @@
 //! | `limit` | Semantic over-fetch before the budget pass trims. Clamped by the orchestrator. |
 //! | `kinds` | Comma-separated episodic kinds to include, and only those. Naming an auto-logged kind here (e.g. `tool_call`) opts back in to it. |
 //! | `exclude_kinds` | Comma-separated episodic kinds to hide, on top of the default exclusions. |
+//! | `max_tokens` | Token budget for this read. Can only *lower* the configured budget, never raise it. |
+//! | `max_chars` | Same, in characters (`max(1, N/4)` tokens). With both given, the smaller wins. |
+//!
+//! Zero, negative or non-numeric budgets are ignored. The layer shares
+//! apply to the lowered budget, so a small `max_chars` shrinks every
+//! layer instead of starving one.
 //!
 //! By default the episodic section omits the auto-logged kinds
 //! (`tool_call`, `tool_call_failed`, `session_start`, `session_end`):
@@ -75,7 +81,8 @@ pub const URI: &str = "mneme://context";
 pub const URI_QUERY_PREFIX: &str = "mneme://context?";
 
 /// RFC 6570 form advertised in `resources/templates/list`.
-pub const URI_TEMPLATE: &str = "mneme://context{?q,scope,limit,kinds,exclude_kinds}";
+pub const URI_TEMPLATE: &str =
+    "mneme://context{?q,scope,limit,kinds,exclude_kinds,max_tokens,max_chars}";
 
 pub struct Context {
     orchestrator: Arc<Orchestrator>,
@@ -127,6 +134,38 @@ impl Context {
             }
         }
         req
+    }
+}
+
+/// Requested token budget from `max_tokens=N` / `max_chars=N`.
+///
+/// `max_chars` converts to `max(1, N/4)` tokens; with both present the
+/// smaller wins. Values that are not positive integers (junk, `0`,
+/// negatives, overflow) are ignored. The caller takes
+/// `min(configured, requested)`, so this can only lower the budget.
+fn parse_budget(uri: &str) -> Option<usize> {
+    let (_, raw_query) = uri.split_once('?')?;
+    let raw_query = raw_query.split('#').next().unwrap_or("");
+    let mut tokens: Option<usize> = None;
+    let mut chars: Option<usize> = None;
+    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let parsed = percent_decode(value)
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0);
+        match (key, parsed) {
+            ("max_tokens", Some(n)) => tokens = Some(n),
+            ("max_chars", Some(n)) => chars = Some((n / 4).max(1)),
+            _ => {}
+        }
+    }
+    match (tokens, chars) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -213,16 +252,22 @@ impl Resource for Context {
                           `tool_call_failed`, `session_start`, `session_end`) and `archived` \
                           events are hidden by default; `?kinds=a,b` includes only those \
                           kinds and `?exclude_kinds=a,b` hides more. Long event payloads are \
-                          clipped and marked `truncated`.",
+                          clipped and marked `truncated`. `?max_tokens=N` / `?max_chars=N` \
+                          lower the token budget for this read (never raise it); the layer \
+                          shares apply to the lowered budget.",
             mime_type: "application/json",
         }
     }
 
     async fn read(&self, uri: &str) -> Result<ResourceContent, ResourceError> {
         let req = Self::parse_request(uri);
+        let requested = parse_budget(uri);
+        let budget = TokenBudget {
+            max_tokens: requested.map_or(self.budget.max_tokens, |r| r.min(self.budget.max_tokens)),
+        };
         let ctx = self
             .orchestrator
-            .build_context_with(&req, self.budget)
+            .build_context_with(&req, budget)
             .await
             .map_err(|e| ResourceError::Internal(format!("build_context: {e}")))?;
 
@@ -311,6 +356,9 @@ impl Resource for Context {
                 "pin_scopes": auto.pin_scopes,
                 "kinds": req.kinds,
                 "exclude_kinds": req.exclude_kinds,
+                // What the caller asked for; the budget in force is the
+                // top-level `max_tokens`.
+                "max_tokens": requested,
                 "shares": {
                     "episodic_max": shares.episodic_max,
                     "semantic_min": shares.semantic_min,
@@ -325,7 +373,7 @@ impl Resource for Context {
                 "semantic": ctx.layer_tokens.semantic,
             },
             "total_tokens": ctx.total_tokens,
-            "max_tokens": self.budget.max_tokens,
+            "max_tokens": budget.max_tokens,
         });
         let text = serde_json::to_string(&body)
             .map_err(|e| ResourceError::Internal(format!("serialise: {e}")))?;
@@ -456,9 +504,101 @@ mod tests {
     }
 
     #[test]
-    fn template_advertises_the_kind_filters() {
+    fn template_advertises_the_kind_filters_and_budget() {
         assert!(URI_TEMPLATE.contains("kinds"));
         assert!(URI_TEMPLATE.contains("exclude_kinds"));
+        assert!(URI_TEMPLATE.contains("max_tokens"));
+        assert!(URI_TEMPLATE.contains("max_chars"));
+    }
+
+    #[test]
+    fn parse_budget_reads_tokens_and_chars_and_takes_the_smaller() {
+        assert_eq!(parse_budget("mneme://context"), None);
+        assert_eq!(parse_budget("mneme://context?max_tokens=700"), Some(700));
+        assert_eq!(parse_budget("mneme://context?max_chars=2000"), Some(500));
+        assert_eq!(parse_budget("mneme://context?max_chars=3"), Some(1));
+        assert_eq!(
+            parse_budget("mneme://context?max_tokens=700&max_chars=2000"),
+            Some(500)
+        );
+        assert_eq!(
+            parse_budget("mneme://context?max_chars=8000&max_tokens=300#frag"),
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn parse_budget_ignores_junk() {
+        for uri in [
+            "mneme://context?max_tokens=0",
+            "mneme://context?max_tokens=-5",
+            "mneme://context?max_tokens=abc",
+            "mneme://context?max_chars=&max_tokens",
+            "mneme://context?max_chars=99999999999999999999999999",
+        ] {
+            assert_eq!(parse_budget(uri), None, "{uri}");
+        }
+        // A junk value does not mask a valid one.
+        assert_eq!(
+            parse_budget("mneme://context?max_tokens=junk&max_chars=400"),
+            Some(100)
+        );
+    }
+
+    #[tokio::test]
+    async fn max_chars_lowers_the_budget_and_layers_share_it() {
+        use crate::memory::semantic::MemoryKind;
+        let tmp = TempDir::new().unwrap();
+        let backing: Arc<dyn Storage> = MemoryStorage::new();
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::with_dim(4));
+        let semantic =
+            SemanticStore::open_disabled(tmp.path(), Arc::clone(&backing), embedder).unwrap();
+        let procedural = Arc::new(ProceduralStore::open(tmp.path()).unwrap());
+        let episodic = Arc::new(EpisodicStore::new(backing));
+        for i in 0..8 {
+            semantic
+                .remember(
+                    &format!("budget topic memory number {i}: {}", "detail ".repeat(20)),
+                    MemoryKind::Fact,
+                    vec![],
+                    "global".into(),
+                )
+                .await
+                .unwrap();
+            episodic
+                .record(
+                    "decision",
+                    "global",
+                    &format!(
+                        "{{\"content\":\"budget topic event number {i}: {}\"}}",
+                        "detail ".repeat(20)
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        let orch = Arc::new(Orchestrator::new(semantic, procedural, episodic));
+        let ctx = Context::new(orch, TokenBudget::for_tests(2000));
+
+        let v = read_json(&ctx, "mneme://context?q=budget%20topic&max_chars=2000").await;
+        assert_eq!(v["max_tokens"], 500);
+        assert_eq!(v["request"]["max_tokens"], 500);
+        assert!(v["total_tokens"].as_u64().unwrap() <= 500, "{v}");
+        assert!(!v["semantic"].as_array().unwrap().is_empty());
+        assert!(!v["episodic"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn max_tokens_cannot_raise_the_budget() {
+        let (ctx, _tmp) = fixture();
+        let v = read_json(&ctx, "mneme://context?max_tokens=999999").await;
+        assert_eq!(v["max_tokens"], 2000);
+        assert_eq!(v["request"]["max_tokens"], 999_999);
+        let v = read_json(&ctx, "mneme://context?max_chars=99999999").await;
+        assert_eq!(v["max_tokens"], 2000);
+        let v = read_json(&ctx, "mneme://context").await;
+        assert_eq!(v["max_tokens"], 2000);
+        assert!(v["request"]["max_tokens"].is_null());
     }
 
     #[test]
