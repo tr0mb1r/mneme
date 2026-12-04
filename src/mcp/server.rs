@@ -1572,7 +1572,13 @@ mod tests {
             checkpoint_scheduler,
             Arc::clone(&episodic),
             Arc::clone(&scope_state),
-        );
+        )
+        // The payload assertions below cover `full` mode; `ids` is the
+        // default since 1.7.
+        .with_dispatch_policy(DispatchPolicy {
+            log_values: crate::config::LogToolCallValues::Full,
+            ..DispatchPolicy::default()
+        });
         run_session(server, input.as_bytes()).await;
 
         let events = episodic
