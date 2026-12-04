@@ -80,6 +80,16 @@ subtle = "2"
 # the network. hyper 1.x + tower 0.5 were already in the tree; axum
 # with default features off adds only the HTTP/1 router on top.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# MCP protocol layer: lifecycle, version negotiation (2024-11-05 through
+# 2026-07-28, stateless included), newline-delimited stdio framing and
+# the Streamable HTTP server. mneme's own code supplies the handler
+# (`crate::mcp::handler`) and keeps auth, Origin policy and the session
+# cap in front of rmcp's HTTP service.
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+tokio-util = { version = "0.7", default-features = false }
+# Reads rmcp's SSE replies frame by frame so the HTTP layer can answer
+# with plain JSON (already in the tree via axum and rmcp).
+http-body-util = "0.1"
 
 # v1.2 encryption-at-rest (ADR-0013).
 # `chacha20poly1305` provides XChaCha20-Poly1305 — D3 ratified that

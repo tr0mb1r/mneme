@@ -102,6 +102,13 @@ pub const EPI_KEY_PREFIX: &[u8] = b"epi:";
 /// tiers; reads merge results from both prefixes.
 pub const WARM_KEY_PREFIX: &[u8] = b"wepi:";
 
+/// Single-row marker for the session the running process has open:
+/// JSON `{session_id, scope, started_at}`. Written next to
+/// `session_start`, deleted after a clean `session_end`; a leftover one
+/// at boot means the previous process died. Deliberately outside the
+/// `epi:` / `wepi:` prefixes so event scans never see it.
+pub const OPEN_SESSION_KEY: &[u8] = b"episodic_meta:open_session";
+
 /// Which tier a row was read from. Surfaced on `recall_recent` and
 /// `export` rows so a caller can tell an aged-out event from a current
 /// one. The store itself only ever returns `Hot` and `Warm`; `Cold`
@@ -282,6 +289,17 @@ fn default_index_kinds() -> Arc<[String]> {
 /// Default `retrieval_weight` when the caller doesn't specify one.
 /// Equal-weight events sort purely by recency.
 pub const DEFAULT_RETRIEVAL_WEIGHT: f32 = 1.0;
+
+/// Event kinds the server writes by itself (ADR-0009): tool-call
+/// mirrors and session boundaries. They record that something happened
+/// in a scope, not that the scope holds anything, so `list_scopes`
+/// ignores them.
+pub const AUTO_LOGGED_KINDS: &[&str] = &[
+    "tool_call",
+    "tool_call_failed",
+    "session_start",
+    "session_end",
+];
 
 /// One row in the episodic hot tier.
 ///
@@ -1128,6 +1146,16 @@ mod tests {
     use super::*;
     use crate::storage::memory_impl::MemoryStorage;
     use serde_json::json;
+
+    #[test]
+    fn auto_logged_kinds_are_excluded_from_auto_context_by_default() {
+        for k in AUTO_LOGGED_KINDS {
+            assert!(
+                crate::orchestrator::DEFAULT_EXCLUDED_KINDS.contains(k),
+                "{k} is auto-logged but not in DEFAULT_EXCLUDED_KINDS"
+            );
+        }
+    }
 
     fn store() -> EpisodicStore {
         let storage: Arc<dyn Storage> = MemoryStorage::new();

@@ -78,6 +78,16 @@ pub mod error_codes {
 }
 
 impl Response {
+    /// An error response carrying an already-built [`ErrorObject`].
+    pub fn from_error(id: Id, error: ErrorObject) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.into(),
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+
     pub fn success(id: Id, result: Value) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.into(),

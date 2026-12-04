@@ -200,6 +200,7 @@ impl Tool for Remember {
         let scope = args
             .get("scope")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_owned())
             .unwrap_or_else(|| self.scope_state.current());
 
@@ -261,7 +262,7 @@ impl Tool for Remember {
             let passed_tags = tags.clone();
             match self
                 .store
-                .remember_or_dedupe(content, kind, tags, scope)
+                .remember_or_dedupe(content, kind, tags, scope.clone())
                 .await
                 .map_err(|e| ToolError::Internal(format!("remember failed: {e}")))?
             {
@@ -283,13 +284,18 @@ impl Tool for Remember {
                         format!("already stored as {id}")
                     };
                     let result = ToolResult::text(text)
-                        .with_meta(json!({ "deduplicated": true, "id": id.to_string() }));
+                        .with_meta(json!({ "deduplicated": true, "id": id.to_string() }))
+                        .with_structured(json!({
+                            "id": id.to_string(),
+                            "deduplicated": true,
+                            "scope": scope,
+                        }));
                     return Ok(secret_guard::attach(result, secret_advisory, id));
                 }
             }
         } else {
             self.store
-                .remember_checked(content, kind, tags, scope, true)
+                .remember_checked(content, kind, tags, scope.clone(), true)
                 .await
                 .map_err(|e| ToolError::Internal(format!("remember failed: {e}")))?
         };
@@ -369,7 +375,12 @@ impl Tool for Remember {
             meta.insert("provenance".into(), json!(record.provenance.as_str()));
         }
 
-        let mut result = ToolResult::text(text);
+        let mut result = ToolResult::text(text).with_structured(json!({
+            "id": id.to_string(),
+            "deduplicated": false,
+            "scope": scope,
+            "kind": kind.as_str(),
+        }));
         if !meta.is_empty() {
             result = result.with_meta(Value::Object(meta));
         }
@@ -625,6 +636,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArguments(_)));
+    }
+
+    #[tokio::test]
+    async fn blank_scope_falls_back_to_the_current_scope() {
+        let tmp = TempDir::new().unwrap();
+        let s = store(&tmp);
+        let scope = ScopeState::new("personal");
+        scope.set("work").unwrap();
+        let r = Remember::new(Arc::clone(&s), scope);
+        let res = r
+            .invoke(json!({ "content": "blank scope", "scope": "  " }))
+            .await
+            .unwrap();
+        assert_eq!(res.structured.as_ref().unwrap()["scope"], "work");
+        let res = r
+            .invoke(json!({ "content": "padded scope", "scope": " pad " }))
+            .await
+            .unwrap();
+        assert_eq!(res.structured.as_ref().unwrap()["scope"], " pad ");
     }
 
     #[tokio::test]

@@ -413,6 +413,7 @@ mod tests {
                 hot_to_warm_days: 28,
                 warm_to_cold_days: 180,
                 cold_exempt_kinds: Vec::new(),
+                auto_kinds_ttl_days: 0,
             },
             SchedulerConfig::disabled(),
             vec![],
@@ -431,6 +432,7 @@ mod tests {
         assert_eq!(cons["errors_total"], 0);
         assert_eq!(cons["last_promoted_to_warm"], 0);
         assert_eq!(cons["last_archived_to_cold"], 0);
+        assert_eq!(cons["last_expired_auto_events"], 0);
 
         sched.shutdown().await;
     }
@@ -465,6 +467,7 @@ mod tests {
                 hot_to_warm_days: 28,
                 warm_to_cold_days: 180,
                 cold_exempt_kinds: Vec::new(),
+                auto_kinds_ttl_days: 0,
             },
             SchedulerConfig::disabled(),
             vec![],
@@ -506,6 +509,7 @@ mod tests {
                 hot_to_warm_days: 28,
                 warm_to_cold_days: 180,
                 cold_exempt_kinds: Vec::new(),
+                auto_kinds_ttl_days: 0,
             },
             SchedulerConfig::disabled(),
             vec![],

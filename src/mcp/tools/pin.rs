@@ -18,7 +18,7 @@ const DESCRIPTION: &str = "Promote a piece of information to procedural \
 memory. Pinned items appear at the top of every recall context until \
 explicitly unpinned. Use sparingly: this is the right place for \
 hard preferences ('use Rust over Python'), persistent identity \
-facts, and binding decisions; not for transient state.";
+facts, and binding decisions; not for transient state. Edit a pin in place with `update`.";
 
 pub struct Pin {
     store: Arc<ProceduralStore>,
@@ -88,16 +88,19 @@ impl Tool for Pin {
         let scope = args
             .get("scope")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_owned())
             .unwrap_or_else(|| self.scope_state.current());
 
         let id = self
             .store
-            .pin(content.trim().to_owned(), tags, scope)
+            .pin(content.trim().to_owned(), tags, scope.clone())
             .await
             .map_err(|e| ToolError::Internal(format!("pin failed: {e}")))?;
         Ok(secret_guard::attach(
-            ToolResult::text(format!("pinned {id}")).with_id(id),
+            ToolResult::text(format!("pinned {id}"))
+                .with_id(id)
+                .with_structured(json!({ "id": id.to_string(), "scope": scope })),
             secret_advisory,
             id,
         ))
@@ -144,6 +147,17 @@ mod tests {
         }))
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn blank_scope_falls_back_to_the_current_scope() {
+        let (p, _tmp) = fresh_pin();
+        let res = p
+            .invoke(json!({ "content": "a rule", "scope": " \t" }))
+            .await
+            .unwrap();
+        assert_eq!(res.structured.as_ref().unwrap()["scope"], "personal");
+        assert!(res.structured.as_ref().unwrap()["id"].is_string());
     }
 
     /// A credential-shaped string. Assembled at runtime so this file

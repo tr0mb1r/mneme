@@ -1,4 +1,4 @@
-//! MCP Streamable HTTP transport (protocol revision `2025-06-18`).
+//! MCP Streamable HTTP transport, served by rmcp.
 //!
 //! Lets an agent that can't spawn a local subprocess — typically one
 //! running in another container on the same Docker / Compose network —
@@ -6,13 +6,21 @@
 //! transport; `mneme daemon` runs it next to the Unix socket when
 //! `[http] enabled = true`.
 //!
+//! rmcp's `StreamableHttpService` speaks the protocol: legacy sessions
+//! (`initialize` mints an `Mcp-Session-Id`) for clients on 2025-11-25
+//! and older, and the stateless per-request mode of 2026-07-28, picked
+//! per request. mneme wraps it in a guard layer that keeps the
+//! behaviour clients of earlier mneme releases rely on.
+//!
 //! Endpoints:
 //!
 //! - `POST /mcp` — one JSON-RPC message per request body. Requests get
 //!   `200 application/json` carrying the response; notifications and
-//!   client responses get `202 Accepted` with no body. mneme never
-//!   sends server→client requests, so it never needs to upgrade a POST
-//!   to an SSE stream.
+//!   client responses get `202 Accepted` with no body. rmcp answers
+//!   legacy-session requests as a one-message SSE stream; mneme has
+//!   nothing to stream mid-call, so the guard returns that message as
+//!   plain JSON, which every client handles (and the Hermes hook that
+//!   ships in `templates/hermes` requires).
 //! - `GET /mcp` — `405`. The spec lets a server decline the standalone
 //!   SSE stream, and mneme has nothing to push.
 //! - `DELETE /mcp` — ends the session named by `Mcp-Session-Id`.
@@ -23,13 +31,16 @@
 //!   bearer token: version disclosure stays behind auth, unlike the
 //!   health probes.
 //!
-//! Sessions: an `initialize` request mints a fresh [`McpSession`]
-//! (with its own scope cell, same SEC-001 isolation as the daemon's
-//! per-connection registries) and returns its id in the
-//! `Mcp-Session-Id` response header. Every later request must echo
-//! it; an unknown id gets `404`, which tells a spec-compliant client to
-//! re-initialize. Sessions idle for longer than the TTL are swept, and
-//! the table is capped so a misbehaving client can't grow it unbounded.
+//! Sessions: each legacy session gets its own [`McpSession`] (its own
+//! scope cell, same SEC-001 isolation as the daemon's per-connection
+//! registries, and its own working session). A non-`initialize`
+//! request without `Mcp-Session-Id` or 2026-07-28 request metadata gets
+//! `400`; an unknown or expired id gets `404`, which tells a
+//! spec-compliant client to re-initialize. Sessions idle for longer
+//! than the TTL are closed, and the table is capped so a misbehaving
+//! client can't grow it unbounded. Stateless requests share one
+//! `McpSession` on the process-wide working session (see
+//! [`crate::mcp::handler`]).
 //!
 //! Security:
 //!
@@ -42,29 +53,35 @@
 //! - Requests carrying an `Origin` header are rejected unless the
 //!   origin is allow-listed (DNS-rebinding defence the spec requires).
 //!   Non-browser MCP clients don't send `Origin`, so the default empty
-//!   list blocks browsers without affecting agents.
-//! - Bodies are capped at the same 16 MiB as a stdio frame.
+//!   list blocks browsers without affecting agents. rmcp's own
+//!   loopback-only `Host` check is off: mneme is reached by container
+//!   and host names, and the bearer token is the gate.
+//! - Bodies are capped at 16 MiB.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
-use axum::routing::{get, post};
-use base64::Engine as _;
-use rand::RngCore;
+use axum::routing::{get, post_service};
+use http_body_util::BodyExt as _;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
-use super::stdio::MAX_FRAME_BYTES;
+use crate::mcp::handler::{MnemeHandler, SessionTracker};
 use crate::mcp::jsonrpc::{Id, Response, error_codes};
 use crate::mcp::server::McpSession;
+
+pub use crate::mcp::handler::SessionFactory;
 
 /// Path of the MCP endpoint.
 pub const MCP_PATH: &str = "/mcp";
@@ -79,14 +96,22 @@ pub const VERSION_PATH: &str = "/version";
 /// spec spells it `Mcp-Session-Id`.
 pub const SESSION_HEADER: &str = "mcp-session-id";
 
+/// Largest request body accepted, the same 16 MiB a stdio frame was
+/// allowed before rmcp took over framing.
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Default cap on concurrent sessions.
 pub const DEFAULT_MAX_SESSIONS: usize = 256;
 /// Default idle lifetime of a session. Long, because agents such as
 /// Hermes keep one MCP connection open for the life of a gateway
 /// process; a swept session costs the client a re-initialize.
 pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-/// How often the sweeper looks for idle sessions.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long `DELETE /mcp` waits for the session's final checkpoint
+/// before replying anyway.
+const DELETE_FLUSH_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Request `_meta` key a 2026-07-28 client puts on every request.
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 
 /// Where the bearer token comes from.
 #[derive(Debug, Clone)]
@@ -117,7 +142,7 @@ impl TokenSource {
     }
 }
 
-/// Everything the HTTP listener needs besides the session factory.
+/// Everything the HTTP listener needs besides the sessions.
 #[derive(Debug, Clone)]
 pub struct HttpOptions {
     pub bind: SocketAddr,
@@ -128,34 +153,30 @@ pub struct HttpOptions {
     pub session_idle_ttl: Duration,
 }
 
-/// Builds a fresh, fully wired [`McpSession`] for each `initialize`.
-pub type SessionFactory = Arc<dyn Fn() -> McpSession + Send + Sync>;
-
-struct Entry {
-    session: Arc<McpSession>,
-    last_seen: Instant,
+/// Where the listener gets its [`McpSession`]s: a fresh one per legacy
+/// session, and the one every stateless request shares.
+#[derive(Clone)]
+pub struct Sessions {
+    pub per_session: SessionFactory,
+    pub stateless: Arc<McpSession>,
 }
 
-struct AppState {
-    factory: SessionFactory,
-    sessions: Mutex<HashMap<String, Entry>>,
+/// State the guard layer and the probes share.
+struct Guard {
     token: TokenSource,
     allowed_origins: Vec<String>,
     max_sessions: usize,
-    session_idle_ttl: Duration,
+    rmcp_sessions: Arc<LocalSessionManager>,
+    tracker: Arc<SessionTracker>,
 }
 
 /// Bind `opts.bind` and serve until `shutdown` resolves.
-pub async fn serve<F>(
-    opts: HttpOptions,
-    factory: SessionFactory,
-    shutdown: F,
-) -> std::io::Result<()>
+pub async fn serve<F>(opts: HttpOptions, sessions: Sessions, shutdown: F) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let listener = bind(&opts).await?;
-    serve_on(listener, opts, factory, shutdown).await
+    serve_on(listener, opts, sessions, shutdown).await
 }
 
 /// Bind the listening socket without serving yet, so a caller that runs
@@ -173,109 +194,97 @@ pub async fn bind(opts: &HttpOptions) -> std::io::Result<tokio::net::TcpListener
 pub async fn serve_on<F>(
     listener: tokio::net::TcpListener,
     opts: HttpOptions,
-    factory: SessionFactory,
+    sessions: Sessions,
     shutdown: F,
 ) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let local = listener.local_addr()?;
-    let state = new_state(&opts, factory);
+    let ct = CancellationToken::new();
+    let (router, tracker) = build(&opts, sessions, ct.clone());
     tracing::info!(
         bind = %local,
         token_source = %opts.token.describe(),
         "transport=http: listening on http://{local}{MCP_PATH}"
     );
-    let sweeper = tokio::spawn(sweep_loop(Arc::clone(&state)));
-    let result = axum::serve(listener, build_router(Arc::clone(&state)))
-        .with_graceful_shutdown(shutdown)
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            ct.cancel();
+        })
         .await;
-    sweeper.abort();
     // Sessions still open when the listener stops are closed here, so
     // their working turns are flushed before the process exits.
-    let open = state.drain();
-    let count = open.len();
-    close_all(open).await;
-    if count > 0 {
-        tracing::info!(closed = count, "transport=http: closed open sessions");
+    let open = tracker.live_count();
+    tracker.close_all().await;
+    if open > 0 {
+        tracing::info!(closed = open, "transport=http: closed open sessions");
     }
     tracing::info!("transport=http: listener stopped");
     result
 }
 
-/// The router on its own, for in-process tests.
-pub fn router(opts: &HttpOptions, factory: SessionFactory) -> Router {
-    build_router(new_state(opts, factory))
+/// The router on its own, for in-process tests, plus the tracker that
+/// can close its sessions.
+pub fn router(opts: &HttpOptions, sessions: Sessions) -> (Router, Arc<SessionTracker>) {
+    build(opts, sessions, CancellationToken::new())
 }
 
-fn new_state(opts: &HttpOptions, factory: SessionFactory) -> Arc<AppState> {
-    Arc::new(AppState {
-        factory,
-        sessions: Mutex::new(HashMap::new()),
+fn build(
+    opts: &HttpOptions,
+    sessions: Sessions,
+    ct: CancellationToken,
+) -> (Router, Arc<SessionTracker>) {
+    let tracker = SessionTracker::new();
+    let mut manager = LocalSessionManager::default();
+    manager.session_config.keep_alive = Some(opts.session_idle_ttl);
+    let manager = Arc::new(manager);
+
+    let config = StreamableHttpServerConfig::default()
+        .disable_allowed_hosts()
+        .with_sse_keep_alive(None)
+        .with_cancellation_token(ct)
+        .with_max_request_body_bytes(MAX_BODY_BYTES);
+    let service = {
+        let tracker = Arc::clone(&tracker);
+        StreamableHttpService::new(
+            move || {
+                Ok(MnemeHandler::http(
+                    Arc::clone(&sessions.per_session),
+                    Arc::clone(&sessions.stateless),
+                    Arc::clone(&tracker),
+                ))
+            },
+            Arc::clone(&manager),
+            config,
+        )
+    };
+
+    let guard = Arc::new(Guard {
         token: opts.token.clone(),
         allowed_origins: opts.allowed_origins.clone(),
         max_sessions: opts.max_sessions.max(1),
-        session_idle_ttl: opts.session_idle_ttl,
-    })
-}
-
-fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route(MCP_PATH, post(post_mcp).get(get_mcp).delete(delete_mcp))
+        rmcp_sessions: manager,
+        tracker: Arc::clone(&tracker),
+    });
+    let mcp = post_service(service.clone())
+        .delete_service(service)
+        .get(get_mcp)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&guard),
+            guard_mcp,
+        ));
+    let router = Router::new()
+        .route(MCP_PATH, mcp)
         .route(HEALTH_PATH, get(health))
         .route(HEALTH_ALIAS_PATH, get(health))
         .route(VERSION_PATH, get(version))
-        .layer(DefaultBodyLimit::max(MAX_FRAME_BYTES))
-        .with_state(state)
+        .with_state(guard);
+    (router, tracker)
 }
 
-async fn sweep_loop(state: Arc<AppState>) {
-    let mut tick = tokio::time::interval(SWEEP_INTERVAL);
-    loop {
-        tick.tick().await;
-        let evicted = state.evict_idle();
-        let count = evicted.len();
-        close_all(evicted).await;
-        if count > 0 {
-            tracing::info!(evicted = count, "transport=http: swept idle sessions");
-        }
-    }
-}
-
-impl AppState {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
-        // A panic while holding this lock can only come from a bug in
-        // the few lines below; the map itself is still consistent.
-        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Remove every session idle for longer than the TTL and return
-    /// them. The caller must [`close_all`] (or [`close_detached`]) what
-    /// comes back: removal alone would drop a session's working turns
-    /// unflushed and leave its checkpoint scheduler to be reaped by
-    /// `Drop` only.
-    fn evict_idle(&self) -> Vec<Arc<McpSession>> {
-        Self::take_idle(&mut self.lock(), self.session_idle_ttl)
-    }
-
-    fn take_idle(map: &mut HashMap<String, Entry>, ttl: Duration) -> Vec<Arc<McpSession>> {
-        let expired: Vec<String> = map
-            .iter()
-            .filter(|(_, e)| e.last_seen.elapsed() >= ttl)
-            .map(|(id, _)| id.clone())
-            .collect();
-        expired
-            .iter()
-            .filter_map(|id| map.remove(id))
-            .map(|e| e.session)
-            .collect()
-    }
-
-    /// Remove and return every session (listener shutdown).
-    fn drain(&self) -> Vec<Arc<McpSession>> {
-        self.lock().drain().map(|(_, e)| e.session).collect()
-    }
-
+impl Guard {
     fn check_origin(&self, headers: &HeaderMap) -> Result<(), Reject> {
         let Some(origin) = headers.get(header::ORIGIN) else {
             return Ok(());
@@ -339,70 +348,71 @@ impl AppState {
         }
     }
 
-    fn create_session(&self) -> Result<(String, Arc<McpSession>), Reject> {
-        let mut map = self.lock();
-        // Expired sessions make room first. They are closed off this
-        // request's path: their flush must not delay the new client.
-        close_detached(Self::take_idle(&mut map, self.session_idle_ttl));
-        if map.len() >= self.max_sessions {
-            tracing::warn!(
-                max = self.max_sessions,
-                "transport=http: session table full; rejecting initialize"
-            );
-            return Err(Reject(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many open MCP sessions; close one with DELETE /mcp",
-            ));
-        }
-        let id = new_session_id();
-        let session = Arc::new((self.factory)());
-        map.insert(
-            id.clone(),
-            Entry {
-                session: Arc::clone(&session),
-                last_seen: Instant::now(),
-            },
-        );
-        tracing::info!(active = map.len(), "transport=http: session opened");
-        Ok((id, session))
-    }
-
-    fn lookup(&self, headers: &HeaderMap) -> Result<Arc<McpSession>, Reject> {
-        let id = session_id(headers)?;
-        let mut map = self.lock();
-        match map.get_mut(id) {
-            Some(e) if e.last_seen.elapsed() < self.session_idle_ttl => {
-                e.last_seen = Instant::now();
-                Ok(Arc::clone(&e.session))
-            }
-            Some(_) => {
-                close_detached(map.remove(id).map(|e| e.session).into_iter().collect());
-                Err(Reject(
-                    StatusCode::NOT_FOUND,
-                    "session expired; re-initialize",
-                ))
-            }
-            None => Err(Reject(
-                StatusCode::NOT_FOUND,
-                "unknown session; re-initialize",
-            )),
-        }
+    fn check(&self, headers: &HeaderMap) -> Result<(), Reject> {
+        self.check_origin(headers)?;
+        self.check_auth(headers)
     }
 }
 
-async fn post_mcp(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> HttpResponse {
-    if let Err(r) = state.check_origin(&headers) {
+/// Everything mneme adds in front of rmcp on `/mcp`.
+async fn guard_mcp(State(guard): State<Arc<Guard>>, mut req: Request, next: Next) -> HttpResponse {
+    if let Err(r) = guard.check(req.headers()) {
         return r.into_response();
     }
-    if let Err(r) = state.check_auth(&headers) {
-        return r.into_response();
+    // rmcp refuses a request without `Host` even with its host check
+    // off. HTTP/1.0 clients may omit it, and mneme never needed it.
+    if !req.headers().contains_key(header::HOST) {
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("localhost"));
     }
+    match *req.method() {
+        Method::POST => post_mcp(&guard, req, next).await,
+        Method::DELETE => {
+            let id = req
+                .headers()
+                .get(SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if let Some(id) = &id
+                && !guard
+                    .rmcp_sessions
+                    .sessions
+                    .read()
+                    .await
+                    .contains_key(id.as_str())
+            {
+                return plain(StatusCode::NOT_FOUND, "unknown session");
+            }
+            let mut resp = next.run(req).await;
+            if resp.status().is_success() {
+                // rmcp says 202; mneme has always said 204, and there is
+                // nothing still pending to accept.
+                *resp.status_mut() = StatusCode::NO_CONTENT;
+                // rmcp replies before its session worker drops the
+                // handler, whose drop starts the close. Wait for that
+                // close so the client's turns are on disk once it sees
+                // the reply.
+                if let Some(id) = id {
+                    guard.tracker.wait_closed(&id, DELETE_FLUSH_DEADLINE).await;
+                }
+                tracing::info!(
+                    active = guard.tracker.live_count(),
+                    "transport=http: session closed by client"
+                );
+            }
+            resp
+        }
+        _ => next.run(req).await,
+    }
+}
 
-    let value: Value = match serde_json::from_slice(&body) {
+async fn post_mcp(guard: &Guard, req: Request, next: Next) -> HttpResponse {
+    let (mut parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => {
             return rpc(
@@ -423,40 +433,141 @@ async fn post_mcp(
         );
     }
 
+    let has_session = parts
+        .headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.is_empty());
     let is_initialize = value.get("method").and_then(Value::as_str) == Some("initialize")
         && value.get("id").is_some();
-    if is_initialize {
-        let (id, session) = match state.create_session() {
-            Ok(x) => x,
-            Err(r) => return r.into_response(),
-        };
-        let mut resp = match session.handle_frame(&body).await {
-            Some(r) => rpc(StatusCode::OK, &r),
-            None => StatusCode::ACCEPTED.into_response(),
-        };
-        if let Ok(v) = HeaderValue::from_str(&id) {
-            resp.headers_mut().insert(SESSION_HEADER, v);
+    let is_stateless = value
+        .pointer("/params/_meta")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(META_PROTOCOL_VERSION));
+    if is_initialize && !has_session {
+        let params = value.get("params");
+        let missing: Vec<&str> = ["protocolVersion", "capabilities", "clientInfo"]
+            .into_iter()
+            .filter(|k| params.and_then(|p| p.get(k)).is_none())
+            .collect();
+        if !missing.is_empty() {
+            // rmcp would read a malformed handshake as a stateless
+            // request and complain about `_meta`; say what is wrong.
+            let id = value
+                .get("id")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or(Id::Null);
+            return rpc(
+                StatusCode::OK,
+                &Response::error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    format!("initialize params are missing: {}", missing.join(", ")),
+                ),
+            );
         }
-        return resp;
+        let open = guard.rmcp_sessions.sessions.read().await.len();
+        if open >= guard.max_sessions {
+            tracing::warn!(
+                max = guard.max_sessions,
+                "transport=http: session table full; rejecting initialize"
+            );
+            return plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many open MCP sessions; close one with DELETE /mcp",
+            );
+        }
+    } else if !has_session && !is_stateless {
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "missing Mcp-Session-Id header; send initialize first",
+        );
     }
 
-    let session = match state.lookup(&headers) {
-        Ok(s) => s,
-        Err(r) => return r.into_response(),
-    };
-    match session.handle_frame(&body).await {
-        Some(r) => rpc(StatusCode::OK, &r),
-        None => StatusCode::ACCEPTED.into_response(),
+    // rmcp insists on both media types; earlier mneme releases served
+    // clients that list only JSON, and still do.
+    parts.headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    let resp = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    if resp.status() == StatusCode::OK
+        && resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    {
+        return sse_to_json(resp).await;
     }
+    if is_initialize && resp.status().is_success() {
+        let active = guard.rmcp_sessions.sessions.read().await.len();
+        tracing::info!(active, "transport=http: session opened");
+    }
+    resp
 }
 
-async fn get_mcp(State(state): State<Arc<AppState>>, headers: HeaderMap) -> HttpResponse {
-    if let Err(r) = state.check_origin(&headers) {
-        return r.into_response();
+/// Turn rmcp's one-message SSE reply into `application/json`, keeping
+/// the status and headers (`Mcp-Session-Id` above all). Reads only as
+/// far as the first JSON-RPC response, so an SSE stream rmcp keeps open
+/// doesn't hold the client.
+async fn sse_to_json(resp: HttpResponse) -> HttpResponse {
+    let (mut parts, mut body) = resp.into_parts();
+    let mut buf = String::new();
+    let mut data = String::new();
+    let mut message: Option<String> = None;
+    'read: while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else { break };
+        let Ok(chunk) = frame.into_data() else {
+            continue;
+        };
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find('\n') {
+            let line: String = buf.drain(..=pos).collect();
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.is_empty() {
+                if is_rpc_response(&data) {
+                    message = Some(std::mem::take(&mut data));
+                    break 'read;
+                }
+                data.clear();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        }
     }
-    if let Err(r) = state.check_auth(&headers) {
-        return r.into_response();
+    if message.is_none() && is_rpc_response(&data) {
+        message = Some(data);
     }
+    let Some(message) = message else {
+        tracing::warn!("transport=http: rmcp's SSE reply carried no JSON-RPC response");
+        return plain(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no response from the MCP handler",
+        );
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CACHE_CONTROL);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    HttpResponse::from_parts(parts, Body::from(message))
+}
+
+fn is_rpc_response(data: &str) -> bool {
+    serde_json::from_str::<Value>(data)
+        .ok()
+        .is_some_and(|v| v.get("result").is_some() || v.get("error").is_some())
+}
+
+async fn get_mcp() -> HttpResponse {
     let mut resp = plain(
         StatusCode::METHOD_NOT_ALLOWED,
         "mneme does not offer a server-to-client SSE stream",
@@ -466,59 +577,14 @@ async fn get_mcp(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Http
     resp
 }
 
-async fn delete_mcp(State(state): State<Arc<AppState>>, headers: HeaderMap) -> HttpResponse {
-    if let Err(r) = state.check_origin(&headers) {
-        return r.into_response();
-    }
-    if let Err(r) = state.check_auth(&headers) {
-        return r.into_response();
-    }
-    let id = match session_id(&headers) {
-        Ok(id) => id,
-        Err(r) => return r.into_response(),
-    };
-    let (removed, active) = {
-        let mut map = state.lock();
-        (map.remove(id), map.len())
-    };
-    match removed {
-        Some(entry) => {
-            // Flushed before the reply: once the client sees 204 its
-            // working turns are on disk and its scheduler has stopped.
-            entry.session.close().await;
-            tracing::info!(active, "transport=http: session closed by client");
-            StatusCode::NO_CONTENT.into_response()
-        }
-        None => plain(StatusCode::NOT_FOUND, "unknown session"),
-    }
-}
-
-/// Close sessions that were removed from the table, one after another.
-async fn close_all(sessions: Vec<Arc<McpSession>>) {
-    for session in sessions {
-        session.close().await;
-    }
-}
-
-/// Close removed sessions on a background task, for callers that hold
-/// the table lock or must not wait for a flush.
-fn close_detached(sessions: Vec<Arc<McpSession>>) {
-    if !sessions.is_empty() {
-        tokio::spawn(close_all(sessions));
-    }
-}
-
 async fn health() -> &'static str {
     "ok"
 }
 
 /// `GET /version`. Behind the same origin and bearer checks as `/mcp`,
 /// so an unauthenticated scanner cannot fingerprint the build.
-async fn version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> HttpResponse {
-    if let Err(r) = state.check_origin(&headers) {
-        return r.into_response();
-    }
-    if let Err(r) = state.check_auth(&headers) {
+async fn version(State(guard): State<Arc<Guard>>, headers: HeaderMap) -> HttpResponse {
+    if let Err(r) = guard.check(&headers) {
         return r.into_response();
     }
     // `axum::Json` needs the `json` feature, which this build leaves
@@ -534,24 +600,6 @@ async fn version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Http
         .into_response()
 }
 
-fn session_id(headers: &HeaderMap) -> Result<&str, Reject> {
-    headers
-        .get(SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .ok_or(Reject(
-            StatusCode::BAD_REQUEST,
-            "missing Mcp-Session-Id header; send initialize first",
-        ))
-}
-
-/// 32 random bytes, URL-safe base64 — visible ASCII as the spec asks.
-fn new_session_id() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
 fn rpc(status: StatusCode, resp: &Response) -> HttpResponse {
     match serde_json::to_vec(resp) {
         Ok(body) => (
@@ -560,13 +608,10 @@ fn rpc(status: StatusCode, resp: &Response) -> HttpResponse {
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             )],
-            body,
+            Bytes::from(body),
         )
             .into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "transport=http: failed to serialise response");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -604,6 +649,8 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request};
     use serde_json::json;
+    use std::sync::Mutex;
+    use std::time::Instant;
     use tower::ServiceExt;
 
     const TOKEN: &str = "test-token-value";
@@ -730,8 +777,16 @@ mod tests {
                 .with_session(session, scheduler, Arc::clone(&episodic), scope)
                 .with_owned_working_session(true)
         });
+        let stateless = Arc::new(factory());
+        let (app, _tracker) = router(
+            &opts,
+            Sessions {
+                per_session: factory,
+                stateless,
+            },
+        );
         Fixture {
-            app: router(&opts, factory),
+            app,
             sessions_dir,
             _tmp: tmp,
         }
@@ -926,20 +981,150 @@ mod tests {
         assert_eq!(v["result"]["serverInfo"]["name"], "mneme");
     }
 
+    /// A 2026-07-28 request: no session, per-request protocol metadata.
+    fn stateless(id: i64, method: &str, params: Value) -> Request<Body> {
+        let mut params = params;
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        let name = params
+            .get("name")
+            .or_else(|| params.get("uri"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let mut req = post(&body, None);
+        let h = req.headers_mut();
+        h.insert(
+            "mcp-protocol-version",
+            HeaderValue::from_static("2026-07-28"),
+        );
+        // SEP-2243 standard headers, required from 2026-07-28 on.
+        h.insert("mcp-method", HeaderValue::from_str(method).unwrap());
+        if let Some(name) = name {
+            h.insert("mcp-name", HeaderValue::from_str(&name).unwrap());
+        }
+        req
+    }
+
+    #[tokio::test]
+    async fn initialize_echoes_every_supported_version() {
+        let mut opts = options(TokenSource::Static(TOKEN.into()));
+        opts.max_sessions = 16;
+        let f = fixture_with(opts);
+        for v in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let mut init = initialize();
+            init["params"]["protocolVersion"] = json!(v);
+            let r = body_json(send(&f.app, post(&init, None)).await).await;
+            assert_eq!(r["result"]["protocolVersion"], v, "{r}");
+        }
+        // Unknown, and 2026-07-28 (which has no handshake): the newest
+        // version that does.
+        for v in ["2099-01-01", "2026-07-28"] {
+            let mut init = initialize();
+            init["params"]["protocolVersion"] = json!(v);
+            let r = body_json(send(&f.app, post(&init, None)).await).await;
+            assert_eq!(r["result"]["protocolVersion"], "2025-11-25", "{v}: {r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_initialize_says_what_is_missing() {
+        let f = fixture();
+        let init = json!({"jsonrpc": "2.0", "id": 4, "method": "initialize",
+                          "params": {"protocolVersion": "2025-06-18"}});
+        let r = body_json(send(&f.app, post(&init, None)).await).await;
+        assert_eq!(r["id"], 4);
+        assert_eq!(r["error"]["code"], -32602);
+        let msg = r["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("capabilities") && msg.contains("clientInfo"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_discover_advertises_both_eras() {
+        let f = fixture();
+        let resp = send(&f.app, stateless(1, "server/discover", json!({}))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let r = body_json(resp).await;
+        let text = r.to_string();
+        assert!(
+            text.contains("2026-07-28") && text.contains("2025-06-18"),
+            "{r}"
+        );
+        assert!(text.contains("mneme"), "{r}");
+    }
+
+    /// The new protocol end to end: no `initialize`, no session id, and
+    /// tools work.
+    #[tokio::test]
+    async fn stateless_requests_are_served_without_a_session() {
+        let f = fixture();
+        let resp = send(&f.app, stateless(1, "tools/list", json!({}))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(SESSION_HEADER).is_none());
+        let r = body_json(resp).await;
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 13, "{r}");
+
+        let call = |id, name: &str, args: Value| {
+            stateless(id, "tools/call", json!({"name": name, "arguments": args}))
+        };
+        let r = body_json(
+            send(
+                &f.app,
+                call(2, "remember", json!({"content": "stateless works"})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let r =
+            body_json(send(&f.app, call(3, "recall", json!({"query": "stateless"}))).await).await;
+        assert!(r.to_string().contains("stateless works"), "{r}");
+        // Nothing per-session was opened for these calls.
+        assert_eq!(f.snapshots(), 0);
+    }
+
+    #[tokio::test]
+    async fn stateless_switch_scope_is_refused_with_a_reason() {
+        let f = fixture();
+        let req = stateless(
+            1,
+            "tools/call",
+            json!({"name": "switch_scope", "arguments": {"scope": "work"}}),
+        );
+        let r = body_json(send(&f.app, req).await).await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("statelessly") && text.contains("scope"),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn sessions_are_isolated() {
         let f = fixture();
         let a = open_session(&f.app).await;
-        // A second session that never sent `initialized` must not
-        // inherit the first one's latch.
-        let resp = send(&f.app, post(&initialize(), None)).await;
-        let b = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+        let b = open_session(&f.app).await;
         assert_ne!(a, b);
-        let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
-        let v = body_json(send(&f.app, post(&list, Some(&b))).await).await;
-        assert_eq!(v["error"]["code"], -32002, "uninitialized session: {v}");
-        let v = body_json(send(&f.app, post(&list, Some(&a))).await).await;
-        assert!(v["result"]["tools"].is_array());
+        // One agent's `switch_scope` stays in its own session.
+        tool(&f.app, &a, "switch_scope", json!({"scope": "work"})).await;
+        let stats = |sid: String| {
+            let app = f.app.clone();
+            async move {
+                let v = tool(&app, &sid, "stats", json!({})).await;
+                v["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        assert!(stats(a).await.contains("work"));
+        assert!(!stats(b).await.contains("\"work\""));
     }
 
     /// L1 working turns belong to the session that produced them.
@@ -1044,9 +1229,10 @@ mod tests {
         wait_for(2).await;
     }
 
-    /// The sweeper's path, and listener shutdown.
+    /// Idle expiry and listener shutdown both close sessions, and only
+    /// a session with turns writes a snapshot.
     #[tokio::test]
-    async fn swept_and_drained_sessions_are_flushed() {
+    async fn expired_and_drained_sessions_are_flushed() {
         let mut opts = options(TokenSource::Static(TOKEN.into()));
         opts.session_idle_ttl = Duration::from_millis(400);
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1057,11 +1243,9 @@ mod tests {
         );
         let storage: Arc<dyn Storage> = crate::storage::memory_impl::MemoryStorage::new();
         let opened: Arc<Mutex<Vec<Arc<ActiveSession>>>> = Arc::default();
-        let factory: SessionFactory = {
-            let opened = Arc::clone(&opened);
-            Arc::new(move || {
-                let (session, scheduler) = working.open().unwrap();
-                opened.lock().unwrap().push(Arc::clone(&session));
+        let bare = {
+            let storage = Arc::clone(&storage);
+            move |session, scheduler| {
                 McpSession::new(
                     Arc::new(ToolRegistry::new()),
                     Arc::new(ResourceRegistry::new()),
@@ -1075,29 +1259,52 @@ mod tests {
                     ))),
                     ScopeState::new("personal"),
                 )
-                .with_owned_working_session(true)
+            }
+        };
+        let (s0, k0) = working.open().unwrap();
+        let stateless = Arc::new(bare(s0, k0));
+        let factory: SessionFactory = {
+            let opened = Arc::clone(&opened);
+            let bare = bare.clone();
+            Arc::new(move || {
+                let (session, scheduler) = working.open().unwrap();
+                opened.lock().unwrap().push(Arc::clone(&session));
+                bare(session, scheduler).with_owned_working_session(true)
             })
         };
-        let state = new_state(&opts, factory);
+        let (app, tracker) = router(
+            &opts,
+            Sessions {
+                per_session: factory,
+                stateless,
+            },
+        );
         let snapshots = || std::fs::read_dir(tmp.path()).unwrap().count();
+        let wait_for = |n: usize| async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while snapshots() != n {
+                assert!(Instant::now() < deadline, "expected {n} snapshot(s)");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
 
-        state.create_session().map_err(|_| ()).unwrap();
-        state.create_session().map_err(|_| ()).unwrap();
-        opened.lock().unwrap()[0].push_turn("user", "swept");
-        assert!(state.evict_idle().is_empty(), "not idle yet");
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        let evicted = state.evict_idle();
-        assert_eq!(evicted.len(), 2);
-        close_all(evicted).await;
+        open_session(&app).await;
+        open_session(&app).await;
+        assert_eq!(tracker.live_count(), 2);
+        opened.lock().unwrap()[0].push_turn("user", "expired");
+        wait_for(1).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tracker.live_count() != 0 {
+            assert!(Instant::now() < deadline, "idle sessions were not closed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(snapshots(), 1, "only the session with a turn is written");
 
-        state.create_session().map_err(|_| ()).unwrap();
+        open_session(&app).await;
         opened.lock().unwrap()[2].push_turn("user", "drained");
-        let open = state.drain();
-        assert_eq!(open.len(), 1);
-        close_all(open).await;
+        tracker.close_all().await;
         assert_eq!(snapshots(), 2);
-        assert!(state.lock().is_empty());
+        assert_eq!(tracker.live_count(), 0);
     }
 
     #[tokio::test]
@@ -1173,7 +1380,7 @@ mod tests {
         let f = fixture_with(opts);
         let resp = send(&f.app, post(&initialize(), None)).await;
         let id = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
-        std::thread::sleep(Duration::from_millis(5));
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
         let resp = send(&f.app, post(&ping, Some(&id))).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -1212,13 +1419,23 @@ mod tests {
         // Exercise `serve` end-to-end over a real socket. No
         // `initialize` is sent, so the factory is never called.
         let factory: SessionFactory = Arc::new(|| unreachable!("no session is opened"));
+        let storage: Arc<dyn Storage> = crate::storage::memory_impl::MemoryStorage::new();
+        let stateless = Arc::new(McpSession::new(
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ResourceRegistry::new()),
+            storage,
+        ));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let mut opts = options(TokenSource::Static(TOKEN.into()));
         opts.bind = addr;
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let handle = tokio::spawn(serve(opts, factory, async {
+        let sessions = Sessions {
+            per_session: factory,
+            stateless,
+        };
+        let handle = tokio::spawn(serve(opts, sessions, async {
             let _ = rx.await;
         }));
         // Poll /healthz over raw TCP until the listener is up.

@@ -233,7 +233,9 @@ writes land in the session's *current* scope, which starts as
   one `Mcp-Session-Id` over HTTP) and nothing else, so one agent's
   switch never leaks into another's. It is not saved: the scope resets to
   the default when Hermes reconnects, when an idle HTTP session expires
-  (24 h), and when mneme restarts.
+  (24 h), and when mneme restarts. Every write reply carries
+  `current_scope` (in `structuredContent`), so a silent reset shows up as
+  a scope you did not expect.
 - **Agents that span topics should pass `scope` explicitly** on every
   write and on every filtered read. Without `scope`, `recall`,
   `recall_recent` and `mneme://context` look across *all* scopes, and the
@@ -325,10 +327,16 @@ What goes into the block:
   hook against an older server shows whatever that server returns,
   unfiltered, so upgrade the server first.
 - **A size cap that never touches pins.** The whole block is capped at
-  `--max-chars` (default 12000). Past that the hook sheds events first,
-  oldest first, then memories, lowest-ranked first, then clips what is
-  left, and prints one line on stderr naming what it shed. If the pins
-  alone exceed the cap they are still injected whole.
+  `--max-chars` (default 12000), and the hook enforces it itself: it
+  does not send `max_chars` to the server, because the server counts a
+  memory at full length while the hook shows it clipped. Past the cap the
+  hook sheds in balance, so a timeline survives next to the memories:
+  events go first only while they take more than 40% of the bullets' text
+  and number more than 3; memories go down to 5. Below those minimums the
+  remaining bullets are clipped first, then dropped from whichever layer
+  holds more text, and one event is kept for as long as two or more
+  memories remain. It prints one line on stderr naming what it shed. If
+  the pins alone exceed the cap they are still injected whole.
 
 ### One scope per conversation
 
@@ -366,18 +374,41 @@ that has an entry in the map. `--scope-key extra.chat_id` (or
 `global`; `--shared-scope ''` reads the thread's scope alone.
 
 - The file is read on each reload, so edits apply without reinstalling.
-- A conversation the map does not list gets the unscoped read. So does
+- A conversation the map does not list gets the unscoped read, which
+  loads every scope, unless you name a fallback (next section). So does
   every conversation when the file is missing or not valid JSON; the hook
   says so on stderr.
 - This needs a mneme 1.6 server. An older one reads `trading,global` as a
   single scope name and returns nothing for it.
-- Compaction summaries the hook records still land in the default scope.
+- Compaction summaries are recorded in the thread's scope (below).
+
+**Unmapped threads: `--default-scope`.** A thread missing from the map
+would otherwise read every scope, injecting every pin from every topic.
+`--default-scope global` (or `MNEME_HOOK_DEFAULT_SCOPE=global` in the
+hook's environment) reads that scope, plus the shared one, instead. The
+hook also prints one stderr line per run naming the unmapped thread id so
+you can add it to the map (with no thread id in the payload at all, the line says so instead); a thread id that has an entry mapping to an
+invalid scope name gets a line saying "maps to an invalid scope" and the
+same fallback. An invalid `--default-scope` value is ignored, with a
+line on stderr.
+
+**Hermes passes no thread id today.** The hook payload has `session_id`
+but not the thread, so `--scope-key` has nothing to read in a topic-per-
+thread setup. The workaround is a small wrapper script that you register
+as the hook command: it looks the thread up from whatever record Hermes
+keeps for the session, adds it to the payload as `extra.thread_id`, then
+runs `mneme-context.py` with the same stdin and flags. `mneme init hermes
+--upgrade` keeps such a wrapper in front of the script (see
+[Upgrading the hook](#upgrading-the-hook)). The cleaner fix is upstream:
+ask Hermes to include `thread_id` in `pre_llm_call` payloads, and the
+wrapper goes away.
 
 **Compaction summaries become timeline events.** When Hermes has just
 compressed the conversation and its summary (the `[CONTEXT COMPACTION`
 message) is new, the hook records it in mneme with `record_event`:
-`kind: "summary"`, payload `{"text": "<summary>", "source":
-"hermes-compaction"}`. Without this, a multi-day session leaves nothing
+`kind: "summary"`, `tags: ["compaction", "hermes"]`, payload
+`{"content": "<summary>", "source": "hermes-compaction"}`, in the
+thread's scope when the scope map resolves one. Without this, a multi-day session leaves nothing
 on the timeline unless the agent remembers to write a digest. Details:
 
 - It runs after the context read, so the new summary isn't part of the
@@ -393,8 +424,11 @@ on the timeline unless the agent remembers to write a digest. Details:
 - It is best effort. A failure (mneme unreachable, a rejected write, a
   summary that trips the [secret guard](#write-guardrails)) prints one
   line on stderr and the context is injected anyway.
-- The hook opens a fresh MCP session, so the event lands in the *default*
-  scope, not whatever scope the agent switched to.
+- The hook opens a fresh MCP session, so it names the scope explicitly:
+  the thread's scope (or the `--default-scope` fallback). With no map and
+  no default there is no scope to name, and the event lands in the
+  server's default scope. The tags keep compaction text out of unrelated
+  searches that filter by tag.
 
 Details:
 
@@ -409,7 +443,8 @@ Details:
   `mneme-context.py` (and the skill) on every run, so local edits are
   overwritten on `--upgrade`. Upgrading the `mneme` binary does not
   update the installed copies: re-run `mneme init hermes --upgrade` to
-  pick up a newer hook.
+  pick up a newer hook. Your changes to the hook's *command* survive; see
+  [Upgrading the hook](#upgrading-the-hook).
 - **Token.** In remote mode the hook reads `MNEME_HTTP_TOKEN` (or your
   `--token-env`) from its environment, falling back to
   `$HERMES_HOME/.env`, because Hermes strips secrets from hook
@@ -430,6 +465,41 @@ Details:
 - **Requirements.** Python 3 (Hermes itself runs on it) and nothing else:
   the script uses only the standard library.
 
+### Upgrading the hook
+
+Since 1.7, `mneme init hermes --upgrade` (and a plain install over an
+existing one) merges with the hook command already in `config.yaml`
+instead of rewriting it:
+
+- **Kept:** flags after the script that mneme does not manage
+  (`--max-chars`, `--scope-key`, `--shared-scope`, `--default-scope`, and
+  any unknown flag), and the item's `timeout`.
+- **Dropped by default: a wrapper** in front of the script (`env ...`,
+  `sudo ...`). It is a new trust decision, so it is only kept, and
+  approved, with `--keep-wrapper`; otherwise a warning names it and says
+  "pass --keep-wrapper to keep it".
+- **Replaced:** the flags mneme manages: `--url`, `--token-env`,
+  `--command`, `--arg`, and `--scope-map` when you pass it. Any
+  abbreviation of a managed flag (`--ur`, `--tok`) is dropped, with its
+  value, and named in a warning. The hook itself refuses abbreviated
+  flags (`allow_abbrev=False`).
+- **`--scope-map` is kept when you do not pass it.** To remove it, edit
+  `config.yaml` or reinstall (`--no-hook`, then install again).
+- **Shown:** the old and new command are printed as a diff, and the parts
+  kept from your command are listed as "now approved", before anything is
+  written: the allowlist entry covers exactly the command written.
+- **Parsing** follows Python's `shlex.split`, the same as Hermes. An item
+  that mentions `mneme-context.py` only in a comment is not treated as
+  mneme's. A command value that spans several YAML lines is refused: the
+  fresh command is used and a warning says so.
+
+`--keep-command` goes further and leaves the command's value exactly as
+it is; the script and its approval are still refreshed. Comments on that
+line may be dropped and the value may be re-quoted. It only applies when
+the command runs the installed hook path
+(`<hermes home>/agent-hooks/mneme-context.py`); a `mneme-context.py` at
+any other path is left alone and nothing is approved.
+
 ### Reading `mneme://context` yourself
 
 The hook uses the same resource an agent can read with
@@ -444,10 +514,11 @@ query parameters change which kinds appear:
 |---|---|
 | `kinds=a,b` | Only events of these kinds. Naming an auto-logged kind (`kinds=tool_call`) brings it back. |
 | `exclude_kinds=a,b` | Also hide these kinds, on top of the default exclusions. |
+| `max_tokens=N` / `max_chars=N` | A smaller budget for this read (`max_chars` counts as N/4 tokens; the smaller of the two wins). It can only lower `auto_context_token_budget`. The server trims by layer, and its estimate counts the full content of memories and events. |
 
 For example `mneme://context?q=deploy&exclude_kinds=observation`. The
-reply's `request` block echoes both lists. `recall_recent` and
-`mneme://recent` are unchanged and still return every kind.
+reply's `request` block echoes the lists and the requested budget.
+`recall_recent` and `mneme://recent` are unchanged and still return every kind.
 
 ## Write guardrails
 
@@ -483,11 +554,13 @@ text under `payload.content`.
 ## The HTTP transport
 
 `mneme serve` (and `mneme daemon` with `[http] enabled`) implement MCP
-Streamable HTTP, protocol revision `2025-06-18`:
+Streamable HTTP, protocol revisions `2024-11-05` through `2026-07-28`
+(served by `rmcp`). Clients that send `initialize` get a session;
+2026-07-28 clients send per-request metadata instead and get none:
 
 | Endpoint | Behaviour |
 |---|---|
-| `POST /mcp` | One JSON-RPC message per request. Requests return `200 application/json`; notifications return `202`. `initialize` returns an `Mcp-Session-Id` header that later requests must send. |
+| `POST /mcp` | One JSON-RPC message per request. Requests return `200 application/json`; notifications return `202`. `initialize` returns an `Mcp-Session-Id` header that later requests must send. A 2026-07-28 request carries its protocol version and capabilities in `_meta` (plus the `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers) and needs no session; `switch_scope` is refused there, so pass `scope` per call. |
 | `DELETE /mcp` | Ends the session named by `Mcp-Session-Id`. |
 | `GET /mcp` | `405`. mneme never pushes server-to-client messages. |
 | `GET /healthz` | `200 ok`, no auth. For container health checks. |
@@ -534,6 +607,31 @@ Settings, with their environment overrides:
 
 `bind` takes an IP address and port. A hostname won't parse: inside a
 container use `0.0.0.0:7878`.
+
+---
+
+## Keeping the timeline small
+
+Every write the agent makes also adds a `tool_call` row to the timeline,
+and each start and stop adds `session_start` / `session_end`. In a Hermes
+deployment these rows were about 70% of the episodic layer. From 1.7:
+
+- Rows are filed under the scope of the call they log, and
+  `list_scopes` ignores them, so they no longer put a scope on the list
+  or sit in `global`.
+- `[episodic] log_tool_call_values` defaults to `ids`: the row holds the
+  memory id, the content's length and a hash, not the text.
+- `[consolidation] auto_kinds_ttl_days` deletes these rows after N days.
+  It is off (`0`); **`30` is a good setting for a Hermes deployment**:
+  add it to `config.toml` in the mneme data directory.
+- A `session_start` with no `session_end` marks an unclean exit (an HTTP
+  reconnect does not count; a killed container does). mneme keeps a
+  marker for the open session and deletes it on clean shutdown; if it is
+  still there at the next boot, mneme writes a `session_end` with
+  `reason` `unclean_exit` in the scope the session was in. Sessions left
+  open by 1.6 or earlier are not repaired. In Compose, give the
+  mneme service `stop_grace_period: 30s` so a normal `docker stop` can
+  finish the clean shutdown first.
 
 ---
 

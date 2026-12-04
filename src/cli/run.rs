@@ -24,13 +24,12 @@ use crate::embed::{self, Embedder};
 use crate::mcp::resources::ResourceRegistry;
 use crate::mcp::server::{McpSession, Server};
 use crate::mcp::tools::ToolRegistry;
-use crate::mcp::transport::stdio::StdioTransport;
 use crate::memory::checkpoint_scheduler::{
     CheckpointScheduler, CheckpointSchedulerConfig, WorkingSessionFactory,
 };
 use crate::memory::consolidation::ConsolidationParams;
 use crate::memory::consolidation_scheduler::{ConsolidationScheduler, SchedulerConfig};
-use crate::memory::episodic::EpisodicStore;
+use crate::memory::episodic::{EpisodicStore, OPEN_SESSION_KEY};
 use crate::memory::procedural::ProceduralStore;
 use crate::memory::semantic::{SemanticStore, SnapshotConfig};
 use crate::memory::working::ActiveSession;
@@ -649,6 +648,15 @@ async fn async_main(
     // Best-effort: a failed emit logs a warning and proceeds (the
     // server still serves; missing one boundary event is degraded
     // mode, not a fatal condition).
+    // Repair the bracket the previous process never closed (kill -9,
+    // crash, power loss) before opening this one. Best effort.
+    match close_unclosed_session(storage.as_ref(), &episodic, "boot").await {
+        Ok(Some(prev)) => {
+            tracing::info!(session_id = %prev, "closed previous session left open by an unclean exit");
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "failed to close the previous session"),
+    }
     let session_id = active_session.id().to_string();
     let started_at = active_session.started_at().to_rfc3339();
     let session_start_payload = serde_json::json!({
@@ -669,12 +677,21 @@ async fn async_main(
     {
         tracing::warn!(error = %e, "failed to record session_start event");
     }
+    if let Err(e) = mark_session_open(
+        storage.as_ref(),
+        &session_id,
+        &scope_state.current(),
+        &started_at,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "failed to write the open-session marker");
+    }
 
-    // Boxed trait objects so every transport variant produces the
-    // same concrete `StdioTransport<Box<...>, Box<...>>` type — one
-    // monomorphisation of `Server::new` regardless of mode. Per-
-    // syscall virtual call cost is negligible against JSON-RPC
-    // frame parsing + storage IO.
+    // Boxed trait objects so every stream transport hands
+    // `Server::run` the same concrete reader/writer types — one
+    // monomorphisation regardless of mode. Per-syscall virtual call
+    // cost is negligible against JSON-RPC parsing + storage IO.
     type AsyncReader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
     type AsyncWriter = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 
@@ -731,20 +748,19 @@ async fn async_main(
                      episodic: Arc<EpisodicStore>,
                      scope_state: Arc<ScopeState>| {
         async move {
-            let transport = StdioTransport::new(reader, writer);
-            let mut server = Server::new(transport, tool, resource, storage)
+            let server = Server::new(tool, resource, storage)
                 .with_session(active_session, checkpoint_scheduler, episodic, scope_state)
                 .with_scope_from_roots(derive_scope_from_roots)
                 .with_dispatch_policy(dispatch_policy);
             if with_signal {
                 tokio::select! {
-                    result = server.run() => result?,
+                    result = server.run(reader, writer) => result?,
                     _ = shutdown_signal() => {
                         tracing::info!("shutdown signal received");
                     }
                 }
             } else {
-                server.run().await?;
+                server.run(reader, writer).await?;
             }
             Ok::<(), anyhow::Error>(())
         }
@@ -780,20 +796,25 @@ async fn async_main(
     // SEC-001 rule as the daemon's accept loop: a fresh `ScopeState`
     // per session so one agent's `switch_scope` can't leak into
     // another's, with the backing stores shared via Arc.
-    let http_session_factory: crate::mcp::transport::http::SessionFactory = {
+    //
+    // `build_session` takes the working session to wire in: a fresh one
+    // per legacy session (owned, closed with it), or the process-wide
+    // boot session for the one `McpSession` that every stateless
+    // (2026-07-28) request shares.
+    type BuildSession =
+        dyn Fn(Arc<ActiveSession>, Arc<CheckpointScheduler>, bool) -> McpSession + Send + Sync;
+    let build_session: Arc<BuildSession> = {
         let semantic = Arc::clone(&semantic);
         let procedural = Arc::clone(&procedural);
         let episodic = Arc::clone(&episodic);
         let storage = Arc::clone(&storage);
         let cold = cold.clone();
         let consolidation = Arc::clone(&consolidation);
-        let open_working = Arc::clone(&open_working);
         let orchestrator = Arc::clone(&orchestrator);
         let sessions_dir = sessions_dir.clone();
         let default_scope = default_scope.clone();
-        Arc::new(move || {
+        Arc::new(move |session_c, sched_c, owned| {
             let scope_c = ScopeState::new(&default_scope);
-            let (session_c, sched_c, owned) = open_working();
             // The orchestrator is a bundle of Arcs; a clone pointed at
             // this session's turns makes `mneme://context` read them.
             let orchestrator_c = Arc::new(
@@ -841,6 +862,21 @@ async fn async_main(
                 .with_dispatch_policy(dispatch_policy)
                 .with_owned_working_session(owned)
         })
+    };
+    let http_sessions = crate::mcp::transport::http::Sessions {
+        per_session: {
+            let build_session = Arc::clone(&build_session);
+            let open_working = Arc::clone(&open_working);
+            Arc::new(move || {
+                let (session_c, sched_c, owned) = open_working();
+                build_session(session_c, sched_c, owned)
+            })
+        },
+        stateless: Arc::new(build_session(
+            Arc::clone(&active_session),
+            Arc::clone(&checkpoint_scheduler),
+            false,
+        )),
     };
 
     match mode {
@@ -946,7 +982,7 @@ async fn async_main(
                     Some(tokio::spawn(crate::mcp::transport::http::serve_on(
                         listener,
                         opts,
-                        http_session_factory,
+                        http_sessions,
                         async move {
                             let _ = rx.changed().await;
                         },
@@ -1100,8 +1136,8 @@ async fn async_main(
                                     // before any MCP frame is read.
                                     // `handshake` returns the
                                     // BufReader subsequent reads
-                                    // share — we hand it to
-                                    // StdioTransport so the same
+                                    // share — we hand it to the
+                                    // MCP server so the same
                                     // internal buffer carries
                                     // through.
                                     let buffered_read = match crate::daemon::auth::handshake(
@@ -1121,10 +1157,7 @@ async fn async_main(
                                             return;
                                         }
                                     };
-                                    let transport =
-                                        StdioTransport::new(buffered_read, write);
-                                    let mut server = Server::new(
-                                        transport,
+                                    let server = Server::new(
                                         tool,
                                         resource,
                                         storage_c,
@@ -1139,9 +1172,9 @@ async fn async_main(
                                     .with_dispatch_policy(dispatch_policy);
                                     // Race the serve loop against the
                                     // daemon-level shutdown broadcast.
-                                    // `Server::run` blocks in
-                                    // `read_frame.await` between
-                                    // requests; on shutdown, dropping
+                                    // `Server::run` waits on the
+                                    // socket between requests; on
+                                    // shutdown, dropping
                                     // the future drops the socket
                                     // halves, the client sees EOF, and
                                     // `wait_for_drain` returns
@@ -1156,7 +1189,7 @@ async fn async_main(
                                                 "transport=daemon-serve-many: client task observed daemon shutdown; closing connection"
                                             );
                                         }
-                                        result = server.run() => {
+                                        result = server.run(buffered_read, write) => {
                                             if let Err(e) = result {
                                                 tracing::warn!(
                                                     error = %e,
@@ -1168,7 +1201,6 @@ async fn async_main(
                                     // The connection is over: flush
                                     // this client's turns (if it had
                                     // any) and stop its scheduler.
-                                    drop(server);
                                     close_working().await;
                                     // guard drops here → counter -= 1
                                 });
@@ -1219,8 +1251,7 @@ async fn async_main(
         }
         TransportMode::Http { .. } => {
             let opts = http.ok_or_else(|| anyhow::anyhow!("HTTP options were not resolved"))?;
-            crate::mcp::transport::http::serve(opts, http_session_factory, shutdown_signal())
-                .await?;
+            crate::mcp::transport::http::serve(opts, http_sessions, shutdown_signal()).await?;
         }
     }
 
@@ -1241,6 +1272,8 @@ async fn async_main(
         .await
     {
         tracing::warn!(error = %e, "failed to record session_end event");
+    } else if let Err(e) = clear_session_marker(storage.as_ref()).await {
+        tracing::warn!(error = %e, "failed to clear the open-session marker");
     }
 
     tracing::info!("mneme MCP server stopped");
@@ -1388,6 +1421,67 @@ async fn shutdown_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = sigterm.recv() => {}
     }
+}
+
+/// Write the `session_end` the previous process never wrote.
+///
+/// O(1): one `get` of the [`OPEN_SESSION_KEY`] marker, which each
+/// process puts next to its `session_start` and deletes after its clean
+/// `session_end`. A marker found at boot means that process died
+/// (kill -9, crash, power loss), so an unclean `session_end` is
+/// recorded in the marker's scope and the repaired session id is
+/// returned. The marker is left in place; [`mark_session_open`]
+/// overwrites it with the new session. `None` when there is no marker.
+///
+/// The first boot after an upgrade has no marker and so repairs
+/// nothing: a session left open by the pre-marker version stays open.
+pub(crate) async fn close_unclosed_session(
+    storage: &dyn Storage,
+    episodic: &EpisodicStore,
+    detected_by: &str,
+) -> anyhow::Result<Option<String>> {
+    let Some(raw) = storage.get(OPEN_SESSION_KEY).await? else {
+        return Ok(None);
+    };
+    let marker: serde_json::Value = serde_json::from_slice(&raw)?;
+    let (Some(sid), Some(scope)) = (
+        marker.get("session_id").and_then(|v| v.as_str()),
+        marker.get("scope").and_then(|v| v.as_str()),
+    ) else {
+        anyhow::bail!("malformed open-session marker");
+    };
+    let payload = serde_json::json!({
+        "session_id": sid,
+        "clean_shutdown": false,
+        "reason": "unclean_exit",
+        "detected_at": chrono::Utc::now().to_rfc3339(),
+        "detected_by": detected_by,
+    });
+    episodic.record_json("session_end", scope, &payload).await?;
+    Ok(Some(sid.to_owned()))
+}
+
+/// Record this process's open session in the [`OPEN_SESSION_KEY`] marker.
+pub(crate) async fn mark_session_open(
+    storage: &dyn Storage,
+    session_id: &str,
+    scope: &str,
+    started_at: &str,
+) -> anyhow::Result<()> {
+    let marker = serde_json::json!({
+        "session_id": session_id,
+        "scope": scope,
+        "started_at": started_at,
+    });
+    storage
+        .put(OPEN_SESSION_KEY, &serde_json::to_vec(&marker)?)
+        .await?;
+    Ok(())
+}
+
+/// Drop the marker after a clean `session_end`.
+pub(crate) async fn clear_session_marker(storage: &dyn Storage) -> anyhow::Result<()> {
+    Ok(storage.delete(OPEN_SESSION_KEY).await?)
 }
 
 #[cfg(test)]
@@ -1666,5 +1760,108 @@ mod tests {
                         idle clock didn't reset on reconnect");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_bracket_tests {
+    use super::*;
+    use crate::memory::episodic::{RecentFilters, WarmRead};
+    use crate::storage::memory_impl::MemoryStorage;
+
+    fn fixture() -> (Arc<dyn Storage>, EpisodicStore) {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        (storage, store)
+    }
+
+    async fn ends(store: &EpisodicStore) -> Vec<crate::memory::episodic::EpisodicEvent> {
+        store
+            .recall_recent(
+                &RecentFilters {
+                    kind: Some("session_end".into()),
+                    warm: WarmRead::Always,
+                    ..Default::default()
+                },
+                100,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn marker_present_is_closed_in_its_scope() {
+        let (st, s) = fixture();
+        mark_session_open(st.as_ref(), "a", "proj", "t0")
+            .await
+            .unwrap();
+        let closed = close_unclosed_session(st.as_ref(), &s, "boot")
+            .await
+            .unwrap();
+        assert_eq!(closed.as_deref(), Some("a"));
+        let e = ends(&s).await;
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].scope, "proj");
+        let v: serde_json::Value = serde_json::from_str(&e[0].payload).unwrap();
+        assert_eq!(v["session_id"], "a");
+        assert_eq!(v["clean_shutdown"], false);
+        assert_eq!(v["reason"], "unclean_exit");
+        assert_eq!(v["detected_by"], "boot");
+        assert!(v.get("ended_at").is_none());
+        assert!(v["detected_at"].is_string());
+    }
+
+    #[tokio::test]
+    async fn no_marker_is_a_no_op() {
+        let (st, s) = fixture();
+        assert_eq!(
+            close_unclosed_session(st.as_ref(), &s, "boot")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(ends(&s).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn boot_after_clean_shutdown_is_a_no_op() {
+        let (st, s) = fixture();
+        mark_session_open(st.as_ref(), "a", "p", "t0")
+            .await
+            .unwrap();
+        clear_session_marker(st.as_ref()).await.unwrap();
+        assert_eq!(
+            close_unclosed_session(st.as_ref(), &s, "boot")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(ends(&s).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_crashes_in_a_row_are_each_closed() {
+        let (st, s) = fixture();
+        // Boot 1 crashes.
+        mark_session_open(st.as_ref(), "one", "p", "t1")
+            .await
+            .unwrap();
+        // Boot 2 repairs it, opens its own session, then crashes too.
+        let c = close_unclosed_session(st.as_ref(), &s, "boot")
+            .await
+            .unwrap();
+        assert_eq!(c.as_deref(), Some("one"));
+        mark_session_open(st.as_ref(), "two", "q", "t2")
+            .await
+            .unwrap();
+        // Boot 3 repairs the second.
+        let c = close_unclosed_session(st.as_ref(), &s, "boot")
+            .await
+            .unwrap();
+        assert_eq!(c.as_deref(), Some("two"));
+        let e = ends(&s).await;
+        assert_eq!(e.len(), 2);
+        assert!(e.iter().any(|x| x.scope == "p"));
+        assert!(e.iter().any(|x| x.scope == "q"));
     }
 }

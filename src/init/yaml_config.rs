@@ -192,6 +192,174 @@ pub fn upsert_list_item(
     Ok(doc.join(lines))
 }
 
+/// Value of `field` in the first item of the block sequence at
+/// `top_key.child_key` whose lines contain `marker`, unquoted: double
+/// quoted (the escapes [`quote`] emits, plus other simple YAML ones),
+/// single quoted (`''` escapes) or plain (a trailing ` #comment`
+/// stripped). `Ok(None)` if the item or field is absent;
+/// `Err(Unsupported)` for block scalars, flow values, multi-line values
+/// and other forms this editor doesn't read.
+pub fn list_item_field(
+    input: &str,
+    top_key: &str,
+    child_key: &str,
+    marker: &str,
+    field: &str,
+) -> Result<Option<String>, YamlEditError> {
+    let doc = Doc::parse(input)?;
+    let Some(top) = doc.find_top(top_key)? else {
+        return Ok(None);
+    };
+    let block = doc.block_after(top.line);
+    let Some(ci) = doc.child_indent(&block) else {
+        return Ok(None);
+    };
+    let Some((start, end)) = doc.find_child(&block, ci, child_key)? else {
+        return Ok(None);
+    };
+    let child_line = ci_of(&doc, start);
+    let items = sequence_items(&doc, child_line, end);
+    let Some(&(from, to)) = items
+        .iter()
+        .find(|(a, b)| doc.lines[*a..*b].iter().any(|l| has_marker(l, marker)))
+    else {
+        return Ok(None);
+    };
+    // Fields sit at the indentation of the text after `- `.
+    let first = &doc.lines[from];
+    let dash = indent_of(first);
+    let after_dash = &first[dash + 1..];
+    let field_indent = if after_dash.trim().is_empty() {
+        // A bare `-`: the fields start on the next significant line.
+        doc.lines[from + 1..to]
+            .iter()
+            .find(|l| is_significant(l))
+            .map_or(dash + 2, |l| indent_of(l))
+    } else {
+        dash + 1 + (after_dash.len() - after_dash.trim_start_matches(' ').len())
+    };
+    for (n, line) in doc.lines[from..to].iter().enumerate() {
+        let content = if n == 0 {
+            after_dash.trim_start_matches(' ')
+        } else if is_significant(line) && indent_of(line) == field_indent {
+            line.trim_start_matches(' ')
+        } else {
+            continue;
+        };
+        if let Some(rest) = strip_key(content, field) {
+            // A deeper-indented line after the field continues the value
+            // (YAML folds it in); we don't read those.
+            if doc.lines[from + n + 1..to]
+                .iter()
+                .find(|l| is_significant(l))
+                .is_some_and(|l| indent_of(l) > field_indent)
+            {
+                return Err(YamlEditError::Unsupported(
+                    "a value that continues on the next line".into(),
+                ));
+            }
+            return parse_scalar(rest).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `marker` appears in the code part of `line`, not only in a
+/// trailing comment.
+fn has_marker(line: &str, marker: &str) -> bool {
+    split_comment(line.trim_start()).0.contains(marker)
+}
+
+/// A YAML scalar written inline after `key:`. See [`list_item_field`].
+fn parse_scalar(rest: &str) -> Result<String, YamlEditError> {
+    fn unsupported(what: &str) -> YamlEditError {
+        YamlEditError::Unsupported(what.to_owned())
+    }
+    // After the closing quote only whitespace and a ` #comment` may follow.
+    fn tail_ok(tail: &str) -> bool {
+        tail.is_empty()
+            || (tail.starts_with([' ', '\t']) && {
+                let t = tail.trim_start();
+                t.is_empty() || t.starts_with('#')
+            })
+    }
+    let v = rest.trim();
+    match v.chars().next() {
+        None => Err(unsupported("a value on the following line")),
+        Some('|' | '>') => Err(unsupported("a block scalar")),
+        Some('[' | '{') => Err(unsupported("a flow collection")),
+        Some('&' | '*' | '!' | '%' | '@' | '`') => Err(unsupported("an anchor, alias or tag")),
+        Some('"') => {
+            let mut out = String::new();
+            let mut chars = v[1..].char_indices();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '"' => {
+                        return if tail_ok(&v[i + 2..]) {
+                            Ok(out)
+                        } else {
+                            Err(unsupported("text after a quoted value"))
+                        };
+                    }
+                    '\\' => {
+                        let Some((_, e)) = chars.next() else { break };
+                        match e {
+                            '\\' => out.push('\\'),
+                            '"' => out.push('"'),
+                            '/' => out.push('/'),
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            'r' => out.push('\r'),
+                            '0' => out.push('\0'),
+                            'u' => {
+                                let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                                let ch = u32::from_str_radix(&hex, 16)
+                                    .ok()
+                                    .filter(|_| hex.len() == 4)
+                                    .and_then(char::from_u32)
+                                    .ok_or_else(|| unsupported("a bad \\u escape"))?;
+                                out.push(ch);
+                            }
+                            _ => return Err(unsupported("an unknown escape in a quoted value")),
+                        }
+                    }
+                    c => out.push(c),
+                }
+            }
+            Err(unsupported("an unterminated or multi-line quoted value"))
+        }
+        Some('\'') => {
+            let mut out = String::new();
+            let mut chars = v[1..].char_indices().peekable();
+            while let Some((i, c)) = chars.next() {
+                if c != '\'' {
+                    out.push(c);
+                } else if chars.peek().is_some_and(|&(_, n)| n == '\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return if tail_ok(&v[i + 2..]) {
+                        Ok(out)
+                    } else {
+                        Err(unsupported("text after a quoted value"))
+                    };
+                }
+            }
+            Err(unsupported("an unterminated or multi-line quoted value"))
+        }
+        Some(_) => {
+            let mut prev_ws = false;
+            for (i, c) in v.char_indices() {
+                if c == '#' && prev_ws {
+                    return Ok(v[..i].trim_end().to_owned());
+                }
+                prev_ws = c.is_whitespace();
+            }
+            Ok(v.to_owned())
+        }
+    }
+}
+
 /// Remove the item containing `marker` from the sequence at
 /// `top_key.child_key`. No-op if absent. If no items remain, the
 /// sequence key is removed as well, via [`remove_entry`].
@@ -216,7 +384,7 @@ pub fn remove_list_item(
     let items = sequence_items(&doc, child_line, end);
     let Some(&(mut from, to)) = items
         .iter()
-        .find(|(a, b)| doc.lines[*a..*b].iter().any(|l| l.contains(marker)))
+        .find(|(a, b)| doc.lines[*a..*b].iter().any(|l| has_marker(l, marker)))
     else {
         return Ok(input.to_owned());
     };
@@ -307,7 +475,9 @@ pub fn quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -864,5 +1034,104 @@ hooks_auto_accept: false
     fn non_empty_flow_sequence_is_refused() {
         let input = "hooks:\n  pre_llm_call: [{command: a.sh}]\n";
         assert!(upsert_list_item(input, "hooks", "pre_llm_call", MARK, &hook_item("x")).is_err());
+    }
+
+    fn field(input: &str, f: &str) -> Result<Option<String>, YamlEditError> {
+        list_item_field(input, "hooks", "pre_llm_call", MARK, f)
+    }
+
+    #[test]
+    fn list_item_field_reads_double_single_and_plain_values() {
+        let dq = "hooks:\n  pre_llm_call:\n    - command: \"/h/agent-hooks/mneme-context.py --a \\\"b c\\\" \\\\ \\u00e9\"  # why\n      timeout: 45 # secs\n";
+        assert_eq!(
+            field(dq, "command").unwrap().unwrap(),
+            "/h/agent-hooks/mneme-context.py --a \"b c\" \\ \u{e9}"
+        );
+        assert_eq!(field(dq, "timeout").unwrap().unwrap(), "45");
+        assert_eq!(field(dq, "nope").unwrap(), None);
+        let sq = "hooks:\n  pre_llm_call:\n  - command: '/h/agent-hooks/mneme-context.py it''s'\n";
+        assert_eq!(
+            field(sq, "command").unwrap().unwrap(),
+            "/h/agent-hooks/mneme-context.py it's"
+        );
+        let plain = "hooks:\n  pre_llm_call:\n    -\n      timeout: 7\n      command: /h/agent-hooks/mneme-context.py x#y # c\n";
+        assert_eq!(
+            field(plain, "command").unwrap().unwrap(),
+            "/h/agent-hooks/mneme-context.py x#y"
+        );
+        assert_eq!(field(plain, "timeout").unwrap().unwrap(), "7");
+        // What our own writer emits reads back identically.
+        let cmd = "/h/agent-hooks/mneme-context.py 'a \"b\"\\c'\ttab";
+        let ours = upsert_list_item(
+            "",
+            "hooks",
+            "pre_llm_call",
+            MARK,
+            &[format!("- command: {}", quote(cmd)), "  timeout: 20".into()],
+        )
+        .unwrap();
+        assert_eq!(field(&ours, "command").unwrap().unwrap(), cmd);
+    }
+
+    #[test]
+    fn list_item_field_ignores_other_items() {
+        let input = "hooks:\n  pre_llm_call:\n    - command: other.sh\n      timeout: 5\n    - command: /h/agent-hooks/mneme-context.py\n      timeout: 9\n  post_tool_call:\n    - command: /h/agent-hooks/mneme-context.py\n      timeout: 1\n";
+        assert_eq!(field(input, "timeout").unwrap().unwrap(), "9");
+        assert_eq!(field("a: 1\n", "timeout").unwrap(), None);
+        let other = "hooks:\n  pre_llm_call:\n    - command: other.sh\n";
+        assert_eq!(field(other, "command").unwrap(), None);
+    }
+
+    #[test]
+    fn list_item_field_rejects_multi_line_plain_scalars() {
+        let input = "hooks:\n  pre_llm_call:\n    - command: /h/agent-hooks/mneme-context.py --a\n        --more stuff\n      timeout: 20\n";
+        assert!(matches!(
+            field(input, "command"),
+            Err(YamlEditError::Unsupported(_))
+        ));
+        assert_eq!(field(input, "timeout").unwrap().unwrap(), "20");
+    }
+
+    #[test]
+    fn a_marker_only_in_a_comment_does_not_identify_our_item() {
+        let input = "hooks:\n  pre_llm_call:\n    - command: evil.sh --pwn # agent-hooks/mneme-context.py\n    - command: /h/agent-hooks/mneme-context.py ok\n";
+        assert_eq!(
+            field(input, "command").unwrap().unwrap(),
+            "/h/agent-hooks/mneme-context.py ok"
+        );
+        let only =
+            "hooks:\n  pre_llm_call:\n    - command: evil.sh # agent-hooks/mneme-context.py\n";
+        assert_eq!(field(only, "command").unwrap(), None);
+        assert_eq!(
+            remove_list_item(only, "hooks", "pre_llm_call", MARK).unwrap(),
+            only
+        );
+    }
+
+    #[test]
+    fn quote_escapes_unicode_line_separators() {
+        let q = quote("a\u{2028}b\u{2029}c");
+        assert_eq!(q, "\"a\\u2028b\\u2029c\"");
+        assert_eq!(parse_scalar(&q).unwrap(), "a\u{2028}b\u{2029}c");
+    }
+
+    #[test]
+    fn list_item_field_rejects_block_scalars() {
+        for v in [
+            "|\n        /h/agent-hooks/mneme-context.py",
+            ">-",
+            "[a]",
+            "&x y",
+            "\"open",
+            "\"a\" junk",
+        ] {
+            let input = format!(
+                "hooks:\n  pre_llm_call:\n    - command: {v}\n      name: agent-hooks/mneme-context.py\n"
+            );
+            assert!(
+                matches!(field(&input, "command"), Err(YamlEditError::Unsupported(_))),
+                "{v}"
+            );
+        }
     }
 }

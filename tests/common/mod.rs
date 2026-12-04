@@ -199,6 +199,15 @@ impl Harness {
         Arc::new(move || harness.build_session().0)
     }
 
+    /// What the HTTP router needs: a fresh session per `initialize`,
+    /// and the one session stateless (2026-07-28) requests share.
+    pub fn http_sessions(self: &Arc<Self>) -> mneme::mcp::transport::http::Sessions {
+        mneme::mcp::transport::http::Sessions {
+            per_session: self.http_session_factory(),
+            stateless: Arc::new(self.build_session().0),
+        }
+    }
+
     /// Kinds of every event in the hot and warm tiers.
     pub async fn event_kinds(&self) -> Vec<String> {
         let mut events = self.episodic.list_all().await.expect("list hot");

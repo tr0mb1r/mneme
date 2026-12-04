@@ -6,7 +6,7 @@ Mneme tracks three versions independently. Conflating them causes pain.
 |------|----------------|--------------|
 | Crate / binary | `Cargo.toml` `package.version` + git tag `vX.Y.Z` | Per release |
 | On-disk schema | `~/.mneme/schema_version` + `src/migrate/` | Only when format changes |
-| MCP protocol | hardcoded in `src/mcp/server.rs` (`2025-06-18`) | Only when MCP spec advances |
+| MCP protocol | negotiated by the `rmcp` dependency (`2024-11-05` through `2026-07-28`); see `src/mcp/handler.rs` | When `rmcp` adds a revision |
 
 ## Current — `1.x` (post-1.0)
 

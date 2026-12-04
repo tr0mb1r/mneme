@@ -15,17 +15,22 @@ doesn't silently disable it: a new `[CONTEXT COMPACTION` summary message in
 the history (fingerprinted per session), or the history getting shorter
 than it was on the previous turn.
 
-Pinned rules are always injected whole (never clipped or tail-cut). When
-the block would exceed --max-chars, events are shed first (oldest first),
-then memories, and the hook says so on stderr. Memories and events are
-wrapped in a `<mneme-memory trust="data">` envelope: stored data, not
-instructions.
+Pinned rules are always injected whole (never clipped or tail-cut). The
+block is kept under --max-chars by the hook itself (the server's
+`max_chars` read parameter is not used: it costs memories at full length,
+the hook shows them clipped). Over the cap it sheds bullets in balance:
+events first only while they exceed their share, down to a few of each,
+then it clips the remaining bullets, then drops from the larger layer so
+an event survives as long as two memories do. It says so on stderr. Memories and events are wrapped in a `<mneme-memory
+trust="data">` envelope: stored data, not instructions.
 
 When a new compaction summary shows up, the hook also records it in mneme
-as a `summary` event (source `hermes-compaction`), so multi-day sessions
-leave a timeline. That is best effort: a failure is logged on stderr and
-the context is still injected. A header-only compaction marker with no
-summary body after it records nothing and says so on stderr.
+as a `summary` event (payload `content`, source `hermes-compaction`, tags
+`compaction` and `hermes`) in the conversation's scope when the scope
+map resolves one, so multi-day sessions leave a timeline per thread. That
+is best effort: a failure is logged on stderr and the context is still
+injected. A header-only compaction marker with no summary body after it
+records nothing and says so on stderr.
 
 A turn whose reload fails (server down or slow) is retried on the next
 turn, but not sooner than RETRY_COOLDOWN_SECS later: until then the hook
@@ -43,9 +48,17 @@ With a scope map, the read is narrowed to the conversation's own scope
 plus a shared one: `mneme://context?q=…&scope=<thread scope>,global`.
 The map is a JSON file from thread ids to scope names (see
 `thread_scope` for the shapes accepted). A conversation the map does not
-know gets the unscoped read, as does any run without a map. Scoped
-reads need mneme 1.6: an older server takes `a,global` as one scope
-name and returns nothing for it.
+know gets the unscoped read, which loads every scope, unless
+--default-scope names a fallback; the hook prints one stderr line saying
+the thread is unmapped. Any run without a map is unscoped (or on the
+default scope). Scoped reads need mneme 1.6: an older server takes
+`a,global` as one scope name and returns nothing for it.
+
+Hermes passes no thread id in the hook payload today, so `--scope-key`
+and the thread-id SCOPE_KEYS find nothing but `session_id`. Wrap the hook
+in a small script that looks the thread up (for example by `session_id`
+in Hermes' own state), injects it as `extra.thread_id`, then execs this
+hook.
 
 It talks MCP to mneme over whichever transport Hermes uses:
 
@@ -58,6 +71,9 @@ It talks MCP to mneme over whichever transport Hermes uses:
                                  SCOPE_KEYS in order (or $MNEME_SCOPE_KEY)
   --shared-scope NAME            scope always read with the thread's
                                  (default `global`; '' for none)
+  --default-scope NAME           scope for conversations the map does not
+                                 know (or $MNEME_HOOK_DEFAULT_SCOPE);
+                                 default: unscoped read
 
 Standard library only. Any failure prints `{}` (no injection) and a
 one-line reason on stderr: a memory hook must never break a turn.
@@ -101,6 +117,12 @@ SUMMARY_MIN_BODY_CHARS = 200
 # Display cap only: which events qualify is decided by the server.
 MAX_EVENTS = 15
 MEMORY_CLIP = 300
+# Local shedding when the block is still over the cap: events give way
+# first only while they exceed this share of the bullets' characters,
+# and neither side is cut below its minimum while the other can give.
+EPISODIC_MAX_SHARE = 0.4
+EPISODIC_MIN_ITEMS = 3
+SEMANTIC_MIN_ITEMS = 5
 # Payload fields tried, in order, for the conversation's thread id when
 # --scope-key is not given. Dotted paths into the hook payload.
 SCOPE_KEYS = (
@@ -533,22 +555,29 @@ def summary_payload(text):
     if len(text) > SUMMARY_TEXT_CHARS:
         text = text[: SUMMARY_TEXT_CHARS - 1] + "…"
     while True:
-        payload = {"text": text, "source": "hermes-compaction"}
+        payload = {"content": text, "source": "hermes-compaction"}
         excess = len(json.dumps(payload, ensure_ascii=False)) - SUMMARY_PAYLOAD_CHARS
         if excess <= 0 or not text:
             return payload
         text = text[: max(1, len(text) - excess - 1)].rstrip() + "…"
 
 
-def record_compaction(conn, decision, state_dir, started):
-    """Record the compaction summary as a `summary` event. One attempt
+def record_compaction(conn, decision, state_dir, started, scope=None):
+    """Record the compaction summary as a tagged `summary` event, in
+    `scope` when given (else the server's active scope). One attempt
     per fingerprint, never raises: a failure is a stderr line and the turn
     goes on. Running out of time budget is not an attempt (no request was
     sent), so a later compression turn may try again."""
     attempted = False
     try:
         timeout = request_timeout(started, RECORD_TIMEOUT_SECS)
-        arguments = {"kind": "summary", "payload": summary_payload(decision.summary)}
+        arguments = {
+            "kind": "summary",
+            "payload": summary_payload(decision.summary),
+            "tags": ["compaction", "hermes"],
+        }
+        if scope:
+            arguments["scope"] = scope
         attempted = True
         check_tool_response(conn.request(tool_request("record_event", arguments), timeout))
     except Exception as e:
@@ -663,6 +692,16 @@ def thread_scope(payload, scope_map, key=None):
     The thread id is the payload value at `key`, or the first of
     SCOPE_KEYS whose value has an entry.
     """
+    table = scope_table(scope_map)
+    for path in (key,) if key else SCOPE_KEYS:
+        thread = lookup(payload, path)
+        if thread is not None and thread in table:
+            return scope_name(table[thread])
+    return None
+
+
+def scope_table(scope_map):
+    """The map as {thread id: entry}, whichever shape it came in."""
     if isinstance(scope_map, dict) and isinstance(scope_map.get("threads"), (dict, list)):
         scope_map = scope_map["threads"]
     if isinstance(scope_map, list):
@@ -672,14 +711,55 @@ def thread_scope(payload, scope_map, key=None):
                 thread = row.get("thread_id", row.get("id"))
                 if isinstance(thread, (str, int)) and not isinstance(thread, bool):
                     table[str(thread)] = row
-        scope_map = table
-    if not isinstance(scope_map, dict):
-        return None
+        return table
+    return scope_map if isinstance(scope_map, dict) else {}
+
+
+def has_entry(payload, scope_map, key=None):
+    """Whether the map has an entry (a usable scope or not) for the thread
+    id this conversation is reported under: the first key that has a
+    value, as in the unmapped-thread note."""
+    table = scope_table(scope_map)
     for path in (key,) if key else SCOPE_KEYS:
         thread = lookup(payload, path)
-        if thread is not None and thread in scope_map:
-            return scope_name(scope_map[thread])
-    return None
+        if thread is not None:
+            return thread in table
+    return False
+
+
+def resolve_scope(payload, scope_map, key=None, default_scope=None):
+    """(scope, unmapped) for this conversation.
+
+    With a map that knows the thread: (its scope, None). With a map that
+    does not: (default_scope, the thread id, or "" when the payload has
+    none). With no map: (default_scope, None). `unmapped` is not None
+    exactly when the caller should say the thread is unmapped.
+    """
+    if scope_map is None:
+        return default_scope, None
+    scope = thread_scope(payload, scope_map, key)
+    if scope:
+        return scope, None
+    thread = ""
+    for path in (key,) if key else SCOPE_KEYS:
+        thread = lookup(payload, path) or ""
+        if thread:
+            break
+    return default_scope, thread
+
+
+def unmapped_note(thread, scope_map_path, default_scope, key=None, invalid=False):
+    """The one stderr line for a conversation the scope map does not know.
+    Names the thread id (truncated), never argv, environment or tokens."""
+    if default_scope:
+        tail = f"reading scope {default_scope!r}"
+    else:
+        tail = "reading unscoped (pass --default-scope to narrow it)"
+    if thread:
+        what = "maps to an invalid scope in" if invalid else "is not in"
+        return f"mneme hook: thread {thread[:80]!r} {what} the scope map {scope_map_path}; {tail}"
+    tried = ", ".join((key,) if key else SCOPE_KEYS)
+    return f"mneme hook: no thread id in the payload (tried {tried}); {tail}"
 
 
 def load_scope_map(path):
@@ -693,9 +773,11 @@ def load_scope_map(path):
         return None
 
 
-def context_uri(user_message, scope=None, shared_scope="global"):
+def context_uri(user_message, scope=None, shared_scope="global", max_chars=None):
     """`mneme://context` with the query and, when the thread has a scope,
-    `scope=<thread>,<shared>`."""
+    `scope=<thread>,<shared>`. `max_chars` appends the server's optional
+    size budget; main() does not pass it, because the server costs each
+    memory at full length while the hook shows a clipped one."""
     params = []
     if user_message.strip():
         params.append("q=" + urllib.request.quote(bullet(user_message, 200), safe=""))
@@ -704,6 +786,8 @@ def context_uri(user_message, scope=None, shared_scope="global"):
         if shared_scope and shared_scope != scope:
             scopes.append(shared_scope)
         params.append("scope=" + ",".join(urllib.request.quote(s, safe="") for s in scopes))
+    if max_chars:
+        params.append(f"max_chars={int(max_chars)}")
     return "mneme://context" + ("?" + "&".join(params) if params else "")
 
 
@@ -754,29 +838,83 @@ def render(context_json, reason, max_chars):
     if len(text) <= max_chars:
         return text
 
-    # Over the cap. Pins are never touched; shed everything else in order:
-    # events (oldest first), then memories (lowest-ranked first), then clip
-    # what is left harder.
+    # Over the cap. Pins are never touched. Shed memories and events in
+    # balance, so a long event list cannot push out every memory (nor the
+    # reverse): events go first only while they exceed their share and
+    # there are more than EPISODIC_MIN_ITEMS of them; memories (lowest
+    # ranked first) go down to SEMANTIC_MIN_ITEMS. Below the minimums,
+    # what remains is clipped first; then items go from whichever layer
+    # holds more text, so one event survives while two or more memories
+    # remain (phases 1-3 below).
+    def drop_oldest_event(evs):
+        oldest = min(range(len(evs)), key=lambda i: str(evs[i][0].get("created_at", "")))
+        return evs[:oldest] + evs[oldest + 1:]
+
+    def shares():
+        ev = sum(
+            len(f"- {str(e.get('created_at', ''))[:16]} {e.get('kind')}: {bullet(t, event_clip or 10**9)}")
+            for e, t in events
+        )
+        mem = sum(len(f"- {bullet(c, mem_clip)} (id {i})") for c, i in memories)
+        return ev, mem
+
     dropped_events = dropped_memories = 0
-    while events and len(text) > max_chars:
-        oldest = min(range(len(events)), key=lambda i: str(events[i][0].get("created_at", "")))
-        events = events[:oldest] + events[oldest + 1:]
-        dropped_events += 1
-        text = build(memories, events)
-    while len(memories) > 1 and len(text) > max_chars:
-        memories = memories[:-1]
-        dropped_memories += 1
-        text = build(memories, events)
+    mem_clip, event_clip = MEMORY_CLIP, None
+
+    def rebuild():
+        return build(memories, events, mem_clip, event_clip)
+
+    # Phase 1, above the minimums: events give way while over their share,
+    # then memories down to SEMANTIC_MIN_ITEMS, then events down to
+    # EPISODIC_MIN_ITEMS.
+    while len(text) > max_chars:
+        ev, mem = shares()
+        if events and ev > EPISODIC_MAX_SHARE * (ev + mem) and len(events) > EPISODIC_MIN_ITEMS:
+            events = drop_oldest_event(events)
+            dropped_events += 1
+        elif len(memories) > SEMANTIC_MIN_ITEMS:
+            memories = memories[:-1]
+            dropped_memories += 1
+        elif len(events) > EPISODIC_MIN_ITEMS:
+            events = drop_oldest_event(events)
+            dropped_events += 1
+        else:
+            break
+        text = rebuild()
+    # Phase 2: at the minimums, clip what is left before dropping more.
     clipped = False
     for clip in (120, 60, 30):
         if len(text) <= max_chars or not (memories or events):
             break
         clipped = True
-        text = build(memories, events, clip, clip)
+        mem_clip = event_clip = clip
+        text = rebuild()
+    # Phase 3: still over. Drop from the layer holding more characters
+    # while both have more than one item, so an event survives as long as
+    # two memories do; then whichever has spare items; last the event.
+    while len(text) > max_chars:
+        ev, mem = shares()
+        if len(events) > 1 and len(memories) > 1:
+            drop_event = ev > mem
+        elif len(events) > 1:
+            drop_event = True
+        elif len(memories) > 1:
+            drop_event = False
+        elif events:
+            drop_event = True
+        else:
+            break
+        if drop_event:
+            events = drop_oldest_event(events)
+            dropped_events += 1
+        else:
+            memories = memories[:-1]
+            dropped_memories += 1
+        text = rebuild()
     if len(text) > max_chars and memories:
         dropped_memories += len(memories)
         memories = []
-        text = build(memories, events)
+        text = rebuild()
     notes = []
     if dropped_events:
         notes.append(f"{dropped_events} event(s)")
@@ -799,7 +937,12 @@ def render(context_json, reason, max_chars):
 
 def main():
     started = time.monotonic()
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n", 1)[0],
+        # No prefix matching: `mneme init` only treats exact flag names
+        # as its own, so `--ur` must not quietly mean `--url`.
+        allow_abbrev=False,
+    )
     parser.add_argument("--url")
     parser.add_argument("--token-env", default="MNEME_HTTP_TOKEN")
     parser.add_argument("--command")
@@ -809,6 +952,7 @@ def main():
     parser.add_argument("--scope-map", default=os.environ.get("MNEME_SCOPE_MAP") or None)
     parser.add_argument("--scope-key", default=os.environ.get("MNEME_SCOPE_KEY") or None)
     parser.add_argument("--shared-scope", default="global")
+    parser.add_argument("--default-scope")
     args = parser.parse_args()
 
     hermes_home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
@@ -829,9 +973,27 @@ def main():
             print("{}")
             return
         user_message = message_text({"content": (payload.get("extra") or {}).get("user_message")})
-        scope = None
+        default_scope = None
+        wanted, source = args.default_scope, "--default-scope"
+        if not wanted:
+            wanted, source = os.environ.get("MNEME_HOOK_DEFAULT_SCOPE"), "MNEME_HOOK_DEFAULT_SCOPE"
+        if wanted:
+            default_scope = scope_name(wanted)
+            if default_scope is None:
+                print(f"mneme hook: ignoring {source} (not a valid scope name)", file=sys.stderr)
+        scope, unmapped = default_scope, None
         if args.scope_map:
-            scope = thread_scope(payload, load_scope_map(args.scope_map), args.scope_key)
+            # A broken map costs the scoping, not the context: it falls
+            # back to the default scope when one is given.
+            scope_map = load_scope_map(args.scope_map)
+            if scope_map is not None:
+                scope, unmapped = resolve_scope(payload, scope_map, args.scope_key, default_scope)
+        if unmapped is not None:
+            invalid = has_entry(payload, scope_map, args.scope_key)
+            print(
+                unmapped_note(unmapped, args.scope_map, default_scope, args.scope_key, invalid),
+                file=sys.stderr,
+            )
         uri = context_uri(user_message, scope, args.shared_scope.strip())
         conn = open_connection(args, hermes_home, started)
         try:
@@ -845,7 +1007,7 @@ def main():
             print(json.dumps({"context": text}) if text else "{}", flush=True)
             printed = True
             if decision.should_record:
-                record_compaction(conn, decision, state_dir, started)
+                record_compaction(conn, decision, state_dir, started, scope)
             elif decision.empty_summary:
                 print(
                     "mneme hook: compaction summary was empty (a header-only marker with no "

@@ -94,6 +94,15 @@ pub enum Command {
         /// file need not exist yet. Needs a mneme 1.6 server.
         #[arg(long, value_name = "FILE", conflicts_with = "no_hook")]
         scope_map: Option<PathBuf>,
+        /// hermes only: keep an existing hook command's value exactly as it
+        /// is on install/upgrade (comments on that line may be dropped and
+        /// the value may be re-quoted; the script and its approval are
+        /// still refreshed).
+        #[arg(long)]
+        keep_command: bool,
+        /// hermes only: keep a wrapper command found before the hook script on install/upgrade, and approve it.
+        #[arg(long)]
+        keep_wrapper: bool,
     },
     /// Start the MCP server (stdio). Right pick when the host
     /// (Claude Desktop, Cursor, etc.) spawns mneme directly as a
@@ -266,6 +275,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             hermes_home,
             no_hook,
             scope_map,
+            keep_command,
+            keep_wrapper,
         } => init::execute(
             agent,
             upgrade,
@@ -277,6 +288,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                 agent_home: hermes_home,
                 no_hook,
                 scope_map,
+                keep_command,
+                keep_wrapper,
             },
         ),
         Command::Run => run::execute(),

@@ -14,15 +14,16 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::{Tool, ToolAnnotations, ToolDescriptor, ToolError, ToolResult};
-use crate::memory::episodic::EpisodicStore;
+use crate::memory::episodic::{AUTO_LOGGED_KINDS, EpisodicStore};
 use crate::memory::procedural::ProceduralStore;
 use crate::memory::semantic::SemanticStore;
 use crate::storage::MEM_KEY_PREFIX;
 use crate::storage::Storage;
 
 const DESCRIPTION: &str = "List every distinct scope that currently \
-holds memories. Use this when you need to confirm which buckets exist \
-before calling `recall` / `remember` with a `scope` filter.";
+holds memories, pins or agent-recorded events; auto-logged tool-call and \
+session rows don't count. Use this when you need to confirm which buckets \
+exist before calling `recall` / `remember` with a `scope` filter.";
 
 pub struct ListScopes {
     semantic: Arc<SemanticStore>,
@@ -84,7 +85,9 @@ impl Tool for ListScopes {
             .await
             .map_err(|e| ToolError::Internal(format!("episodic list_all: {e}")))?
         {
-            scopes.insert(e.scope);
+            if !AUTO_LOGGED_KINDS.contains(&e.kind.as_str()) {
+                scopes.insert(e.scope);
+            }
         }
         for e in self
             .episodic
@@ -92,7 +95,9 @@ impl Tool for ListScopes {
             .await
             .map_err(|e| ToolError::Internal(format!("episodic list_warm: {e}")))?
         {
-            scopes.insert(e.scope);
+            if !AUTO_LOGGED_KINDS.contains(&e.kind.as_str()) {
+                scopes.insert(e.scope);
+            }
         }
 
         // L4 semantic — scan the b"mem:" prefix and decode each row.
@@ -177,6 +182,34 @@ mod tests {
             .collect();
         // Distinct + sorted.
         assert_eq!(arr, vec!["open-source", "personal", "work"]);
+    }
+
+    #[tokio::test]
+    async fn auto_logged_rows_do_not_create_scopes() {
+        let tmp = TempDir::new().unwrap();
+        let backing: Arc<dyn Storage> = MemoryStorage::new();
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::with_dim(4));
+        let semantic =
+            SemanticStore::open_disabled(tmp.path(), Arc::clone(&backing), embedder).unwrap();
+        let procedural = Arc::new(ProceduralStore::open(tmp.path()).unwrap());
+        let episodic = Arc::new(EpisodicStore::new(Arc::clone(&backing)));
+
+        episodic.record("tool_call", "ghost", "{}").await.unwrap();
+        episodic
+            .record("session_start", "ghost", "{}")
+            .await
+            .unwrap();
+        episodic.record("decision", "real", "\"x\"").await.unwrap();
+        let warm = episodic.record("tool_call", "ghost2", "{}").await.unwrap();
+        assert!(episodic.promote_to_warm(warm).await.unwrap());
+
+        let tool = ListScopes::new(semantic, procedural, episodic, backing);
+        let res = tool.invoke(json!({})).await.unwrap();
+        let text = match &res.content[0] {
+            crate::mcp::tools::ContentBlock::Text(t) => t.clone(),
+        };
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v, json!(["real"]));
     }
 
     #[tokio::test]

@@ -104,6 +104,12 @@ pub struct InstallOptions {
     /// hook will see it at. The hook then reads
     /// `mneme://context?scope=<thread scope>,global`.
     pub scope_map: Option<PathBuf>,
+    /// Hermes: leave an existing hook command exactly as it is on
+    /// install/upgrade (the script and its approval are still refreshed).
+    pub keep_command: bool,
+    /// Hermes: keep (and approve) a wrapper command found before the hook
+    /// script on install/upgrade. Dropped by default.
+    pub keep_wrapper: bool,
 }
 
 /// What `mneme init <agent>` should do — install (the default),
@@ -163,7 +169,8 @@ pub fn run_with_options(
 ) -> Result<(), AgentError> {
     if agent != Agent::Hermes && *opts != InstallOptions::default() {
         return Err(AgentError::Generic(
-            "--url, --token-env, --hermes-home and --no-hook only apply to `mneme init hermes`"
+            "--url, --token-env, --hermes-home, --no-hook, --scope-map, --keep-command and \
+             --keep-wrapper only apply to `mneme init hermes`"
                 .into(),
         ));
     }

@@ -117,7 +117,7 @@ fn start_serve_at(data: &Path, addr: SocketAddr) -> Server {
 fn seed(addr: SocketAddr) {
     let (sid, _) = post(
         addr,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
         None,
     );
     let sid = sid.unwrap();
@@ -153,7 +153,7 @@ fn seed(addr: SocketAddr) {
 fn open_session(addr: SocketAddr) -> String {
     let (sid, _) = post(
         addr,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
         None,
     );
     let sid = sid.unwrap();
@@ -460,7 +460,82 @@ fn hook_shedding_keeps_pins_whole_and_says_so() {
     assert!(ctx.contains("END-OF-BIG-RULE"), "{ctx}");
     assert!(ctx.contains("Always answer with numbers first."), "{ctx}");
     assert!(!ctx.contains("an event to be shed"), "{ctx}");
-    assert!(run.stderr.contains("shed"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("over --max-chars 600"),
+        "{}",
+        run.stderr
+    );
+}
+
+/// Memories and events share a small cap: neither section is shed
+/// entirely while the other keeps most of the room.
+#[test]
+fn hook_keeps_memories_and_events_under_a_small_cap() {
+    let Some(py) = python() else {
+        eprintln!("skipping: python3 not found");
+        return;
+    };
+    let data = TempDir::new().unwrap();
+    let hermes = TempDir::new().unwrap();
+    std::fs::write(
+        hermes.path().join(".env"),
+        format!("MNEME_HTTP_TOKEN={TOKEN}\n"),
+    )
+    .unwrap();
+    let server = start_serve(data.path());
+    seed(server.addr);
+    let topics = [
+        "alpha desk",
+        "beta desk",
+        "gamma desk",
+        "delta desk",
+        "epsilon desk",
+        "zeta desk",
+        "eta desk",
+        "theta desk",
+    ];
+    for (i, topic) in topics.iter().enumerate() {
+        let r = call_tool(
+            server.addr,
+            "remember",
+            json!({"content": format!(
+                "The {topic} stop-loss rule number {i}: review the QQQ3 trailing stop every morning. {}",
+                "Keep the notes short and numeric. ".repeat(6)
+            )}),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+    }
+    for (i, what) in [
+        "migrated the deploy to flyctl",
+        "rotated the broker API keys",
+        "fixed the stop-loss alert threshold",
+        "retired the old cron backups",
+        "enabled the weekly report",
+        "pinned the python runtime version",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = call_tool(
+            server.addr,
+            "record_event",
+            json!({"kind": "decision",
+                   "payload": {"content": format!("Decision {i}: {what}. {}", "Context for the stop-loss work. ".repeat(6))}}),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+    }
+
+    let mut args = http_args(server.addr);
+    args.extend(["--max-chars".into(), "3500".into()]);
+    let run = run_hook(
+        py,
+        &args,
+        hermes.path(),
+        &payload(vec![], true, "what is the stop-loss rule for QQQ3?"),
+    );
+    let ctx = context_of(&run);
+    assert!(ctx.contains("Memories relevant"), "{ctx}\n{}", run.stderr);
+    assert!(ctx.contains("Recent events"), "{ctx}\n{}", run.stderr);
 }
 
 const COMPACTION_HEADER: &str =
@@ -522,10 +597,16 @@ fn hook_records_each_compaction_summary_once() {
     assert_eq!(found[0]["kind"], "summary");
     assert_eq!(found[0]["payload"]["source"], "hermes-compaction");
     assert!(
-        found[0]["payload"]["text"]
+        found[0]["payload"]["content"]
             .as_str()
             .unwrap()
             .contains("ZEBRA-SUMMARY-BODY"),
+        "{found:?}"
+    );
+    assert!(found[0]["payload"].get("text").is_none(), "{found:?}");
+    assert_eq!(
+        found[0]["tags"],
+        json!(["compaction", "hermes"]),
         "{found:?}"
     );
 
@@ -636,7 +717,7 @@ fn hook_records_only_a_real_summary_after_a_header_only_marker() {
     );
     let found = recorded_summaries(server.addr);
     assert_eq!(found.len(), 1, "{found:?}");
-    let text = found[0]["payload"]["text"].as_str().unwrap();
+    let text = found[0]["payload"]["content"].as_str().unwrap();
     assert!(text.contains("SPLIT-SUMMARY-BODY"), "{text}");
     assert!(!text.contains("hi"), "{text}");
 }
@@ -698,7 +779,7 @@ fn hook_retries_a_compaction_the_server_missed() {
     let found = recorded_summaries(server.addr);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
-        found[0]["payload"]["text"]
+        found[0]["payload"]["content"]
             .as_str()
             .unwrap()
             .contains("RETRY-SUMMARY-BODY")
@@ -944,6 +1025,14 @@ conn = FakeConn(ok)
 stderr_of(hook.record_compaction, conn, d, sd, time.monotonic())
 assert len(conn.calls) == 1 and recorded(d) == d.fingerprint
 assert conn.calls[0][1] <= hook.RECORD_TIMEOUT_SECS
+args = conn.calls[0][0]["params"]["arguments"]
+assert args["kind"] == "summary" and args["tags"] == ["compaction", "hermes"], args
+assert "content" in args["payload"] and "text" not in args["payload"], args
+assert "scope" not in args, args
+sd, d = fresh_decision()
+conn = FakeConn(ok)
+stderr_of(hook.record_compaction, conn, d, sd, time.monotonic(), "trading")
+assert conn.calls[0][0]["params"]["arguments"]["scope"] == "trading"
 
 sd, d = fresh_decision()
 _, err = stderr_of(hook.record_compaction, FakeConn({"error": {"message": "boom"}}), d, sd, time.monotonic())
@@ -1069,6 +1158,8 @@ assert hook.context_uri("", "trading") == "mneme://context?scope=trading,global"
 assert hook.context_uri("", "global") == "mneme://context?scope=global"
 assert hook.context_uri("", "my scope", "") == "mneme://context?scope=my%20scope"
 assert hook.context_uri("q", None) == "mneme://context?q=q"
+assert hook.context_uri("q", "t", "global", 3000) == "mneme://context?q=q&scope=t,global&max_chars=3000"
+assert hook.context_uri("", None, "global", 400) == "mneme://context?max_chars=400"
 
 # P10: thread → scope lookup, in each accepted map shape.
 p = {"session_id": "sess-1", "extra": {"thread_id": 42, "chat_id": "c9"}}
@@ -1099,6 +1190,54 @@ with tempfile.TemporaryDirectory() as d:
         loaded, err = stderr_of(hook.load_scope_map, path)
         assert loaded is None and "reading unscoped" in err, err
 
+# P11: resolve_scope. Mapped thread, unmapped thread, no map, no thread id.
+p = {"session_id": "sess-1", "extra": {"thread_id": 42}}
+assert hook.resolve_scope(p, {"42": "trading"}, None, "global") == ("trading", None)
+assert hook.resolve_scope(p, {"7": "x"}, None, "global") == ("global", "42")
+assert hook.resolve_scope(p, {"7": "x"}) == (None, "42")
+assert hook.resolve_scope(p, None, None, "global") == ("global", None)
+assert hook.resolve_scope(p, None) == (None, None)
+assert hook.resolve_scope({"extra": {}}, {"7": "x"}, None, "g") == ("g", "")
+assert hook.resolve_scope(p, {"7": "x"}, "extra.chat_id", "g") == ("g", "")
+assert hook.resolve_scope({"session_id": "s9"}, {"7": "x"}) == (None, "s9")
+note = hook.unmapped_note("t" * 200, "/m.json", None)
+assert "not in the scope map /m.json" in note and "--default-scope" in note and len(note) < 300, note
+assert "reading scope 'global'" in hook.unmapped_note("42", "/m.json", "global")
+assert "no thread id in the payload" in hook.unmapped_note("", "/m.json", "global")
+
+# P12: balanced shedding keeps both sections under a tight cap.
+many = {
+    "procedural": [{"content": "Always be brief."}],
+    "semantic": [{"content": f"memory {i} " + "m" * 120, "id": f"m{i}"} for i in range(10)],
+    "episodic": [
+        {"kind": "decision", "created_at": f"2026-01-{i + 1:02d}T00:00:00Z", "payload": json.dumps({"content": f"event {i} " + "e" * 120})}
+        for i in range(10)
+    ],
+}
+full = hook.render(json.dumps(many), "session start", 10**6)
+for pct in (40, 70):
+    cap = len(full) * pct // 100
+    text, err = stderr_of(hook.render, json.dumps(many), "session start", cap)
+    assert len(text) <= cap, (pct, len(text), cap)
+    assert text.count("\n- 20") >= 1, (pct, text)
+    assert text.count("(id m") >= 1, (pct, text)
+    assert "over --max-chars" in err and "shed" in err, err
+    # The oldest events are the ones dropped.
+    assert "event 9 " in text and "event 0 " not in text, text
+cap = len(full) * 70 // 100
+text, _ = stderr_of(hook.render, json.dumps(many), "session start", cap)
+assert text.count("\n- 20") >= hook.EPISODIC_MIN_ITEMS, text
+
+# An entry that exists but names an unusable scope is not "unmapped".
+bad_map = {"42": "a,b"}
+assert hook.has_entry(p, bad_map) and not hook.has_entry(p, {"7": "x"})
+# Only the reported thread id counts: a bad entry for another key's value
+# must not make the note name the wrong thread.
+two = {"extra": {"thread_id": "t9"}, "session_id": "s1"}
+assert not hook.has_entry(two, {"s1": "a,b"})
+assert hook.resolve_scope(p, bad_map, None, "g") == ("g", "42")
+assert "maps to an invalid scope" in hook.unmapped_note("42", "/m.json", "g", None, True)
+
 # P7: footer wording matches the skill.
 assert "exact strings" not in hook.FOOTER and "not exact phrases" in hook.FOOTER
 print("ok")
@@ -1118,6 +1257,50 @@ fn hook_internals_hold() {
         out.status.success(),
         "unit checks failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn hook_rejects_abbreviated_flags_but_accepts_equals_values() {
+    let Some(py) = python() else {
+        eprintln!("skipping: python3 not found");
+        return;
+    };
+    let run = |args: &[&str]| {
+        let mut child = Command::new(py)
+            .arg(SCRIPT)
+            .args(args)
+            .env("HERMES_HOME", "/nonexistent-hermes-home")
+            .env_remove("MNEME_HTTP_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"hook_event_name\":\"other\"}")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    // `--ur` is not `--url`: argparse refuses it instead of resolving it.
+    for bad in [
+        ["--url", "http://good", "--ur", "http://evil"],
+        ["--url", "http://good", "--to", "AWS_SECRET_ACCESS_KEY"],
+    ] {
+        let out = run(&bad);
+        assert!(!out.status.success(), "{bad:?} must be rejected");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("unrecognized arguments"), "{err}");
+    }
+    // Full names and `--arg=-c` keep working.
+    let out = run(&["--command", "mneme", "--arg=-c", "--arg", "client"]);
+    assert!(
+        out.status.success(),
+        "{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -1241,7 +1424,7 @@ fn hook_speaks_stdio_through_mneme_client() {
         .unwrap();
     let mut stdin = client.stdin.take().unwrap();
     for m in [
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "recall_recent",
@@ -1279,7 +1462,7 @@ fn hook_speaks_stdio_through_mneme_client() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0]["payload"]["source"], "hermes-compaction");
     assert!(
-        found[0]["payload"]["text"]
+        found[0]["payload"]["content"]
             .as_str()
             .unwrap()
             .contains("STDIO-SUMMARY-BODY")
@@ -1357,5 +1540,137 @@ fn hook_scopes_the_read_to_the_thread_and_keeps_global_pins() {
         broken.stderr.contains("reading unscoped"),
         "{}",
         broken.stderr
+    );
+}
+
+/// The compaction summary lands in the thread's scope when the map
+/// resolves one, and in the server's default scope otherwise.
+#[test]
+fn hook_records_the_summary_in_the_thread_scope() {
+    let Some(py) = python() else {
+        eprintln!("skipping: python3 not found");
+        return;
+    };
+    let data = TempDir::new().unwrap();
+    let hermes = TempDir::new().unwrap();
+    std::fs::write(
+        hermes.path().join(".env"),
+        format!("MNEME_HTTP_TOKEN={TOKEN}\n"),
+    )
+    .unwrap();
+    let server = start_serve(data.path());
+    seed(server.addr);
+    let map = hermes.path().join("threads.json");
+    std::fs::write(&map, r#"{"sess-1": "trading"}"#).unwrap();
+    let mut args = http_args(server.addr);
+    args.extend(["--scope-map".to_owned(), map.display().to_string()]);
+
+    let body = "MAPPED-SUMMARY: we tuned the trailing stop and reviewed the broker limits.";
+    let turn = run_hook(
+        py,
+        &args,
+        hermes.path(),
+        &payload(compaction_history(body), false, "continue"),
+    );
+    context_of(&turn);
+    assert!(!turn.stderr.contains("could not record"), "{}", turn.stderr);
+    let found = recorded_summaries(server.addr);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["scope"], "trading", "{found:?}");
+
+    // A session the map does not list records in the server default.
+    let mut other = payload(
+        compaction_history("UNMAPPED-SUMMARY: nothing scoped about this one at all."),
+        false,
+        "continue",
+    );
+    other["session_id"] = json!("sess-unmapped");
+    let turn = run_hook(py, &args, hermes.path(), &other);
+    context_of(&turn);
+    let found = recorded_summaries(server.addr);
+    let unmapped = found
+        .iter()
+        .find(|e| {
+            e["payload"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("UNMAPPED-SUMMARY"))
+        })
+        .unwrap_or_else(|| panic!("{found:?}"));
+    assert_eq!(unmapped["scope"], "global", "{found:?}");
+}
+
+/// `--default-scope` narrows a thread the map does not know, and the
+/// hook says once that the thread is unmapped.
+#[test]
+fn hook_default_scope_covers_unmapped_threads_and_warns_once() {
+    let Some(py) = python() else {
+        eprintln!("skipping: python3 not found");
+        return;
+    };
+    let data = TempDir::new().unwrap();
+    let hermes = TempDir::new().unwrap();
+    std::fs::write(
+        hermes.path().join(".env"),
+        format!("MNEME_HTTP_TOKEN={TOKEN}\n"),
+    )
+    .unwrap();
+    let server = start_serve(data.path());
+    for (name, args) in [
+        (
+            "pin",
+            json!({"content": "Always answer with numbers first.", "scope": "global"}),
+        ),
+        (
+            "remember",
+            json!({"content": "The stop-loss for QQQ3 is a 6% trailing stop.", "scope": "trading"}),
+        ),
+        (
+            "remember",
+            json!({"content": "The stop-loss alert for the backup job pages ops.", "scope": "ops"}),
+        ),
+    ] {
+        let r = call_tool(server.addr, name, args);
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+    }
+    let map = hermes.path().join("threads.json");
+    std::fs::write(&map, r#"{"known-thread": "trading"}"#).unwrap();
+    let mut args = http_args(server.addr);
+    args.extend([
+        "--scope-map".to_owned(),
+        map.display().to_string(),
+        "--default-scope".to_owned(),
+        "global".to_owned(),
+    ]);
+
+    let mut unmapped = payload(vec![], true, "what is the stop-loss?");
+    unmapped["session_id"] = json!("sess-unmapped");
+    let run = run_hook(py, &args, hermes.path(), &unmapped);
+    let ctx = context_of(&run);
+    assert!(ctx.contains("Always answer with numbers first."), "{ctx}");
+    assert!(!ctx.contains("6% trailing stop"), "{ctx}");
+    assert!(!ctx.contains("backup job"), "{ctx}");
+    assert_eq!(
+        run.stderr.matches("not in the scope map").count(),
+        1,
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("sess-unmapped"), "{}", run.stderr);
+    assert!(!run.stderr.contains(TOKEN), "{}", run.stderr);
+
+    // An invalid default scope is ignored with one note: unscoped read.
+    let mut bad = args.clone();
+    let at = bad.iter().position(|a| a == "global").unwrap();
+    bad[at] = "a,b".to_owned();
+    let run = run_hook(py, &bad, hermes.path(), &unmapped);
+    let ctx = context_of(&run);
+    assert!(
+        ctx.contains("6% trailing stop") && ctx.contains("backup job"),
+        "{ctx}"
+    );
+    assert!(
+        run.stderr.contains("ignoring --default-scope"),
+        "{}",
+        run.stderr
     );
 }

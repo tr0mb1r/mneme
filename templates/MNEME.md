@@ -36,7 +36,9 @@ both are true → ignore the note.
 
 For rules that must apply on every session ("always run cargo fmt before
 commit"), use `pin` instead of `remember`. Pinned items surface on every
-subsequent context assembly via `mneme://procedural`.
+subsequent context assembly via `mneme://procedural`. To change a pinned rule,
+call `update` with its id and the new `content` (or `tags` / `scope`): the id is
+kept, so nothing that cites it breaks. Don't `unpin` and re-pin.
 
 ## Recall
 

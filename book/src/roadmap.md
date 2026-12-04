@@ -19,10 +19,10 @@ elsewhere over Streamable HTTP.
 
 **Streamable HTTP has no server-to-client stream.** `mneme serve` (and
 the daemon with `[http] enabled`) answer every request with plain JSON
-and return `405` for `GET /mcp`, because mneme never sends
-notifications or requests to the client. Resumable streams
-(`Last-Event-ID`), JSON-RPC batching (removed in MCP 2025-06-18), and
-TLS are not implemented; put a reverse proxy in front for TLS. The
+and return `405` for `GET /mcp`, because mneme pushes nothing to the
+client between requests. Resumable streams (`Last-Event-ID`),
+JSON-RPC batching (removed in MCP 2025-06-18), and TLS are not
+implemented; put a reverse proxy in front for TLS. The
 legacy HTTP+SSE transport (MCP 2024-11-05) isn't offered.
 
 ## Agent installers
@@ -38,9 +38,10 @@ rather than silently doing nothing:
 | `codex` | Stub. |
 | `gemini-cli` | Stub. |
 
-`mneme init <agent> --upgrade` is currently an alias for the plain
-install (the install *is* the upgrade — every write overwrites). The flag
-exists so a future behaviour split lands cleanly.
+`mneme init <agent> --upgrade` is an alias for the plain install (the
+install *is* the upgrade). For `hermes` the hook command is merged with
+the existing one since 1.7 (see [CLI surface](./cli.md)); the other
+agents still overwrite.
 
 ## Reserved configuration
 
@@ -73,10 +74,12 @@ ignored, so the caller believed a rule had been pinned). The argument is
 still declared, marked deprecated, so `pinned: false` from an older
 client keeps working. Call `pin` if you want a rule in L0.
 
-**No structured tool output.** MCP 2025-06-18 supports `outputSchema` +
-`structuredContent`; mneme returns JSON inside a text block, so agents
-re-parse it. The shapes are stable and documented in
-[MCP surface](./mcp-surface.md), they're just not machine-declared.
+**No declared output schemas.** Since 1.7 every successful write returns
+`structuredContent` (id, scope, `current_scope`, advisories; see
+[MCP surface](./mcp-surface.md#write-results)), but no tool declares an
+`outputSchema`, and the read tools (`recall`, `recall_recent`, `stats`,
+`export`) still return JSON inside a text block that agents re-parse. The
+shapes are stable and documented, they're just not machine-declared.
 
 **No `prompts`.** The server advertises a `prompts` capability and
 returns an empty list. `summarize_session` is a prompt template wearing
@@ -97,11 +100,16 @@ fragment of an identifier only matches at `_ . - / :` boundaries
 for the event index `recall(layers=[…, "episodic"])` uses. Both indexes
 are rebuilt in memory on the first recall after each start, one pass
 over the stored rows. `[recall] stemming = "en"` is reserved for this
-and not implemented.
+and not implemented. It needs a stemmer dependency, a tokenizer change
+and a reindex of both indexes, and it has to clear the `mneme eval`
+gates, so it is its own piece of work.
 
 **The cold archive is not searched.** `recall` covers hot and warm
 events. Cold events can be read by time (`recall_recent` /
-`export` with `include_cold`), not found by content.
+`export` with `include_cold`, since 1.6), not found by content: a
+`recall` over cold events needs a slow-path read of each quarter bundle
+and is not built. Since 1.7 the server's own rows can expire before they
+get there (`[consolidation] auto_kinds_ttl_days`).
 
 **Events are found by their words only.** L3 has no embeddings
 (ADR-0007), so `recall` over events is lexical: a paraphrase that shares
@@ -135,6 +143,19 @@ sweep in the consolidation pass. What doesn't exist:
 - **Only `recall` refreshes an event's `last_accessed`** (1.6, hot
   events, at most daily). Reading an event through `recall_recent` or
   auto-context does not.
+
+**No per-client provenance.** `remember` takes `provenance` per call
+(1.6), but there is no per-client or per-token default such as
+`[clients.hermes] default_provenance = "observed"`, and `stats` has no
+breakdown by scope. The client name in `initialize` is not authenticated,
+so a default keyed on it would be a claim, not a fact; this needs a
+per-session identity bound to the token first.
+
+**No thread id from Hermes.** The Hermes hook payload has `session_id`
+but no thread id, so a topic-per-thread setup needs a wrapper that adds
+`extra.thread_id` (see [Setting up with Hermes Agent](./hermes-setup.md)).
+Reading Hermes' own database from the hook is not built into mneme: that
+schema belongs to Hermes. The fix belongs upstream.
 
 **No graph fields on events.** ADR-0011's structured cross-references
 aren't on `EpisodicEvent`; relations travel inside the free-form JSON

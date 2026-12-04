@@ -129,6 +129,9 @@ pub struct SchedulerMetrics {
     pub last_promoted_to_warm: u64,
     /// Archived-to-cold count from the most recent pass.
     pub last_archived_to_cold: u64,
+    /// Auto-logged rows deleted by `auto_kinds_ttl_days` in the most
+    /// recent pass.
+    pub last_expired_auto_events: u64,
     /// Orphan L4 vectors tombstoned by the most recent pass. Always
     /// `0` when no [`SemanticStore`] is attached. A persistently
     /// non-zero value means something is interrupting `forget`
@@ -158,6 +161,7 @@ struct SchedulerState {
     errors_total: AtomicU64,
     last_promoted: AtomicU64,
     last_archived: AtomicU64,
+    last_expired_auto: AtomicU64,
     last_orphans_reclaimed: AtomicU64,
 }
 
@@ -175,6 +179,7 @@ impl SchedulerState {
             errors_total: self.errors_total.load(Ordering::SeqCst),
             last_promoted_to_warm: self.last_promoted.load(Ordering::SeqCst),
             last_archived_to_cold: self.last_archived.load(Ordering::SeqCst),
+            last_expired_auto_events: self.last_expired_auto.load(Ordering::SeqCst),
             last_orphans_reclaimed: self.last_orphans_reclaimed.load(Ordering::SeqCst),
         }
     }
@@ -267,6 +272,7 @@ impl ConsolidationScheduler {
             errors_total: AtomicU64::new(0),
             last_promoted: AtomicU64::new(0),
             last_archived: AtomicU64::new(0),
+            last_expired_auto: AtomicU64::new(0),
             last_orphans_reclaimed: AtomicU64::new(0),
         });
 
@@ -374,10 +380,17 @@ async fn do_one_pass(state: &SchedulerState) -> Result<()> {
             state
                 .last_archived
                 .store(report.archived_to_cold as u64, Ordering::SeqCst);
-            if report.promoted_to_warm > 0 || report.archived_to_cold > 0 {
+            state
+                .last_expired_auto
+                .store(report.expired_auto_events as u64, Ordering::SeqCst);
+            if report.promoted_to_warm > 0
+                || report.archived_to_cold > 0
+                || report.expired_auto_events > 0
+            {
                 tracing::info!(
                     promoted_to_warm = report.promoted_to_warm,
                     archived_to_cold = report.archived_to_cold,
+                    expired_auto_events = report.expired_auto_events,
                     "consolidation pass moved events"
                 );
             }
@@ -422,6 +435,7 @@ mod tests {
             hot_to_warm_days: 28,
             warm_to_cold_days: 180,
             cold_exempt_kinds: Vec::new(),
+            auto_kinds_ttl_days: 0,
         }
     }
 

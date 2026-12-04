@@ -46,7 +46,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::Result;
 use crate::config::ConsolidationConfig;
-use crate::memory::episodic::{EpisodicEvent, EpisodicStore};
+use crate::memory::episodic::{AUTO_LOGGED_KINDS, EpisodicEvent, EpisodicStore};
 use crate::storage::Storage;
 use crate::storage::archive::ColdArchive;
 
@@ -60,6 +60,9 @@ pub struct ConsolidationParams {
     /// Kinds that are never archived to cold, however old. Empty: every
     /// kind ages into cold (the pre-1.6 behaviour).
     pub cold_exempt_kinds: Vec<String>,
+    /// Delete hot/warm rows of [`AUTO_LOGGED_KINDS`] older than this many
+    /// days. `0` disables.
+    pub auto_kinds_ttl_days: u32,
 }
 
 impl ConsolidationParams {
@@ -68,6 +71,7 @@ impl ConsolidationParams {
             hot_to_warm_days: c.hot_to_warm_days,
             warm_to_cold_days: c.warm_to_cold_days,
             cold_exempt_kinds: c.cold_exempt_kinds.clone(),
+            auto_kinds_ttl_days: c.auto_kinds_ttl_days,
         }
     }
 }
@@ -78,6 +82,8 @@ impl ConsolidationParams {
 pub struct ConsolidationReport {
     pub promoted_to_warm: usize,
     pub archived_to_cold: usize,
+    /// Auto-logged rows (hot + warm) deleted by `auto_kinds_ttl_days`.
+    pub expired_auto_events: usize,
 }
 
 /// Move aged events through the tier pipeline once, through a private
@@ -94,6 +100,12 @@ pub async fn run(
     run_with_store(&EpisodicStore::new(storage), archive, &params).await
 }
 
+/// `now - days`, or `None` when that instant is not representable (a
+/// huge TTL: nothing can be old enough, so the caller skips its step).
+fn cutoff_before(now: DateTime<Utc>, days: u32) -> Option<DateTime<Utc>> {
+    now.checked_sub_signed(Duration::try_days(i64::from(days))?)
+}
+
 /// Move aged events through the tier pipeline once.
 ///
 /// `store` should be the `EpisodicStore` the rest of the process reads
@@ -107,22 +119,47 @@ pub async fn run_with_store(
 ) -> Result<ConsolidationReport> {
     let now = Utc::now();
 
+    // ---- Step 0: expire auto-logged rows ---------------------------
+    // Runs first so they are gone before they can age into the cold
+    // archive, where `forget` cannot redact them.
+    let mut expired = 0usize;
+    if params.auto_kinds_ttl_days > 0 {
+        // A TTL too large to represent means nothing can be old enough.
+        if let Some(ttl_cutoff) = cutoff_before(now, params.auto_kinds_ttl_days) {
+            let is_expired = |e: &EpisodicEvent| {
+                AUTO_LOGGED_KINDS.contains(&e.kind.as_str()) && e.created_at <= ttl_cutoff
+            };
+            for ev in store.list_all().await?.into_iter().filter(is_expired) {
+                store.delete(ev.id).await?;
+                expired += 1;
+            }
+            for ev in store.list_warm().await?.into_iter().filter(is_expired) {
+                store.delete_warm(ev.id).await?;
+                expired += 1;
+            }
+        }
+    }
+
     // ---- Step 1: hot → warm ----------------------------------------
-    let hot_cutoff = now - Duration::days(params.hot_to_warm_days as i64);
-    let hot = store.list_all().await?;
+    let hot_cutoff = cutoff_before(now, params.hot_to_warm_days);
     let mut promoted = 0usize;
-    for ev in hot {
-        if ev.last_accessed <= hot_cutoff && store.promote_to_warm(ev.id).await? {
-            promoted += 1;
+    if let Some(hot_cutoff) = hot_cutoff {
+        for ev in store.list_all().await? {
+            if ev.last_accessed <= hot_cutoff && store.promote_to_warm(ev.id).await? {
+                promoted += 1;
+            }
         }
     }
 
     // ---- Step 2: warm → cold ---------------------------------------
-    let warm_cutoff = now - Duration::days(params.warm_to_cold_days as i64);
-    let warm = store.list_warm().await?;
+    let warm = match cutoff_before(now, params.warm_to_cold_days) {
+        Some(_) => store.list_warm().await?,
+        None => Vec::new(),
+    };
+    let warm_cutoff = cutoff_before(now, params.warm_to_cold_days);
     let to_archive: Vec<EpisodicEvent> = warm
         .into_iter()
-        .filter(|e| e.last_accessed <= warm_cutoff)
+        .filter(|e| warm_cutoff.is_some_and(|c| e.last_accessed <= c))
         .filter(|e| !params.cold_exempt_kinds.contains(&e.kind))
         .collect();
     let archived = to_archive.len();
@@ -138,6 +175,7 @@ pub async fn run_with_store(
     Ok(ConsolidationReport {
         promoted_to_warm: promoted,
         archived_to_cold: archived,
+        expired_auto_events: expired,
     })
 }
 
@@ -187,6 +225,7 @@ mod tests {
             hot_to_warm_days: hot,
             warm_to_cold_days: warm,
             cold_exempt_kinds: Vec::new(),
+            auto_kinds_ttl_days: 0,
         }
     }
 
@@ -382,6 +421,7 @@ mod tests {
             hot_to_warm_days: 28,
             warm_to_cold_days: 180,
             cold_exempt_kinds: vec!["decision".into(), "summary".into()],
+            auto_kinds_ttl_days: 0,
         };
         let store = EpisodicStore::new(Arc::clone(&storage));
         // Several passes: an exempt row must not go on a later one.
@@ -411,11 +451,66 @@ mod tests {
         // No exemptions: the pre-1.6 behaviour, everything old goes.
         let all = ConsolidationParams {
             cold_exempt_kinds: Vec::new(),
+            auto_kinds_ttl_days: 0,
             ..params
         };
         let report = run_with_store(&store, &archive, &all).await.unwrap();
         assert_eq!(report.archived_to_cold, 2);
         assert_eq!(store.count_warm().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn huge_ttl_skips_expiry_without_panicking() {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let tmp = TempDir::new().unwrap();
+        let archive = ColdArchive::new(tmp.path());
+        let old = Utc::now() - Duration::days(400);
+        let id = _record_backdated_for_tests(&storage, "session_start", "p", "\"x\"", old)
+            .await
+            .unwrap();
+        let params = ConsolidationParams {
+            auto_kinds_ttl_days: u32::MAX,
+            ..cfg(u32::MAX, u32::MAX)
+        };
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        let report = run_with_store(&store, &archive, &params).await.unwrap();
+        assert_eq!(report, ConsolidationReport::default());
+        assert!(store.get(id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn huge_hot_to_warm_days_promotes_nothing() {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let tmp = TempDir::new().unwrap();
+        let archive = ColdArchive::new(tmp.path());
+        let old = Utc::now() - Duration::days(4000);
+        _record_backdated_for_tests(&storage, "k", "p", "\"x\"", old)
+            .await
+            .unwrap();
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        let report = run_with_store(&store, &archive, &cfg(u32::MAX, 180))
+            .await
+            .unwrap();
+        assert_eq!(report.promoted_to_warm, 0);
+        assert_eq!(store.list_all().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn huge_warm_to_cold_days_archives_nothing() {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let tmp = TempDir::new().unwrap();
+        let archive = ColdArchive::new(tmp.path());
+        let old = Utc::now() - Duration::days(4000);
+        _record_backdated_for_tests(&storage, "k", "p", "\"x\"", old)
+            .await
+            .unwrap();
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        let report = run_with_store(&store, &archive, &cfg(28, u32::MAX))
+            .await
+            .unwrap();
+        assert_eq!(report.promoted_to_warm, 1);
+        assert_eq!(report.archived_to_cold, 0);
+        assert_eq!(store.list_warm().await.unwrap().len(), 1);
     }
 
     #[test]
@@ -473,6 +568,7 @@ mod tests {
             hot_to_warm_days: 28,
             warm_to_cold_days: 180,
             cold_exempt_kinds: vec!["decision".into()],
+            auto_kinds_ttl_days: 0,
         };
         run_with_store(&store, &archive, &params).await.unwrap();
 
@@ -494,5 +590,94 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn ttl(days: u32) -> ConsolidationParams {
+        ConsolidationParams {
+            auto_kinds_ttl_days: days,
+            ..cfg(28, 100_000)
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_kinds_ttl_zero_deletes_nothing() {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let tmp = TempDir::new().unwrap();
+        let archive = ColdArchive::new(tmp.path());
+        let old = Utc::now() - Duration::days(400);
+        _record_backdated_for_tests(&storage, "tool_call", "p", "\"x\"", old)
+            .await
+            .unwrap();
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        let r = run_with_store(&store, &archive, &ttl(0)).await.unwrap();
+        assert_eq!(r.expired_auto_events, 0);
+        assert_eq!(
+            store.list_all().await.unwrap().len() + store.list_warm().await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_kinds_older_than_ttl_are_deleted_in_hot_and_warm() {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let tmp = TempDir::new().unwrap();
+        let archive = ColdArchive::new(tmp.path());
+        let now = Utc::now();
+        let old = now - Duration::days(40);
+        let young = now - Duration::days(2);
+        _record_backdated_for_tests(&storage, "tool_call", "p", "\"a\"", old)
+            .await
+            .unwrap();
+        _record_backdated_for_tests(&storage, "decision", "p", "\"d\"", old)
+            .await
+            .unwrap();
+        _record_backdated_for_tests(&storage, "session_start", "p", "\"s\"", young)
+            .await
+            .unwrap();
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        let warm_id = _record_backdated_for_tests(&storage, "tool_call_failed", "p", "\"w\"", old)
+            .await
+            .unwrap();
+        assert!(store.promote_to_warm(warm_id).await.unwrap());
+
+        let r = run_with_store(&store, &archive, &ttl(30)).await.unwrap();
+        assert_eq!(r.expired_auto_events, 2);
+        let mut left = store.list_all().await.unwrap();
+        left.extend(store.list_warm().await.unwrap());
+        let mut kinds: Vec<&str> = left.iter().map(|e| e.kind.as_str()).collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["decision", "session_start"]);
+    }
+
+    #[tokio::test]
+    async fn ttl_runs_before_cold_so_expired_rows_never_reach_cold() {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let tmp = TempDir::new().unwrap();
+        let archive = ColdArchive::new(tmp.path());
+        let ancient = Utc::now() - Duration::days(400);
+        _record_backdated_for_tests(&storage, "tool_call", "p", "\"a\"", ancient)
+            .await
+            .unwrap();
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        let r = run_with_store(&store, &archive, &ttl(30)).await.unwrap();
+        assert_eq!(r.expired_auto_events, 1);
+        assert_eq!(r.archived_to_cold, 0);
+        assert_eq!(r.promoted_to_warm, 0);
+    }
+
+    #[tokio::test]
+    async fn report_counts_expired() {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let tmp = TempDir::new().unwrap();
+        let archive = ColdArchive::new(tmp.path());
+        let old = Utc::now() - Duration::days(60);
+        for k in AUTO_LOGGED_KINDS {
+            _record_backdated_for_tests(&storage, k, "p", "\"x\"", old)
+                .await
+                .unwrap();
+        }
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        let r = run_with_store(&store, &archive, &ttl(30)).await.unwrap();
+        assert_eq!(r.expired_auto_events, AUTO_LOGGED_KINDS.len());
     }
 }

@@ -42,7 +42,10 @@ threshold is user-overridable. See [§7 Configuration knobs](#7-configuration-kn
 ## 2. L0 Procedural — always-on rules
 
 **What it is.** A small JSONL file of pinned items. Each call to
-`pin` appends a line; `unpin` rewrites the file without it. Procedural
+`pin` appends a line; `unpin` rewrites the file without it; `update` on a
+pin's id edits its `content`, `tags` and `scope` in place (the id and
+`created_at` are kept, and the reply's `_meta.previous` holds the old
+values). Procedural
 memory exists to surface high-priority rules ("always run `cargo fmt`
 before commit", "we never push to main") on every recall context
 without semantic search needing to find them first.
@@ -61,7 +64,7 @@ FSEvents (macOS), which coalesces events for tens of seconds. External edits are
 the running server in **under 1 second**.
 
 **Surfaced via:**
-- Tool: `pin` (write), `unpin` (write).
+- Tool: `pin` (write), `unpin` (write), `update` (edit a pin in place).
 - Resource: `mneme://procedural` (read).
 - Auto-context: every pinned item is in every `mneme://context` read;
   pins are never trimmed to fit the token budget. A read scoped with
@@ -247,12 +250,21 @@ fires a pass and refreshes its idle gate. Future modes
 >   in `off`. A secret-guard rejection records only the code
 >   `secret_detected`, never the content.
 >
-> Because the `tool_call` payload carries `remember` / `pin` / `update`
-> `content`, a credential stored under `[guardrails] secrets = "warn"`
+> Rows are filed under the call's own `scope` argument (else the session
+> scope when the call arrived), and `list_scopes` ignores them. From 1.7
+> `[episodic] log_tool_call_values` defaults to `ids`, so the payload holds
+> the id, length and a hash of `content`; with `"full"` it carries the text,
+> and a credential stored under `[guardrails] secrets = "warn"`
 > (or `"off"`) is copied into this log too; `"reject"`, the default,
 > never stores it in either place.
 > - `session_start` on `mneme run` boot.
-> - `session_end` on graceful shutdown (`clean_shutdown=true`).
+> - `session_end` on graceful shutdown (`clean_shutdown=true`), or, at the
+>   next boot, for a previous 1.7+ process that never closed its session
+>   (an open-session marker was still present; `clean_shutdown=false`,
+>   `reason="unclean_exit"`, `detected_by="boot"`, in the session's scope).
+>
+> `[consolidation] auto_kinds_ttl_days` (default `0`, keep) deletes these four
+> kinds after N days.
 >
 > **Agent-driven via `record_event`** (ADR-0008). The agent calls
 > `mneme.record_event(kind, payload, ...)` for any kind beyond the
@@ -471,6 +483,7 @@ else, so parameters ride on the URI's query string:
 | `limit` | Semantic over-fetch before the budget pass trims. Clamped server-side. |
 | `kinds` | Comma-separated event kinds; the L3 section holds only these. Naming an auto-logged kind opts back in to it. |
 | `exclude_kinds` | Comma-separated event kinds to hide from L3, on top of the default exclusions. |
+| `max_tokens` / `max_chars` | A smaller token budget for this read (`max_chars` = N/4 tokens; with both, the smaller). Lower-only: it never raises `auto_context_token_budget`. The estimate counts the full content of memories and events. |
 
 By default the L3 section leaves out the server's own `tool_call`,
 `tool_call_failed`, `session_start` and `session_end` events: in one
@@ -503,7 +516,7 @@ Verified by `orchestrator::tests::build_context_is_deterministic` and
 `build_context_at_is_reproducible_for_a_fixed_now`.
 
 **Surfaced via:** Resource `mneme://context` (fixed form) and
-`mneme://context{?q,scope,limit,kinds,exclude_kinds}` (advertised via
+`mneme://context{?q,scope,limit,kinds,exclude_kinds,max_tokens,max_chars}` (advertised via
 `resources/templates/list`).
 
 **What runs today:** All of the above.

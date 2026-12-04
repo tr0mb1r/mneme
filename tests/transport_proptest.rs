@@ -1,13 +1,76 @@
-//! Property tests for the stdio transport and JSON-RPC parser.
+//! Property tests for the wire layer: the JSON-RPC parser behind
+//! `McpSession::handle_frame`, and a real connection served by rmcp.
 //!
-//! The invariant: no input — random bytes, malformed JSON, oversized
-//! frames, mid-message EOF, embedded NULs — should panic. Every error
-//! path either returns a typed error or surfaces as EOF; the server
-//! must always be able to keep going (or shut down cleanly).
+//! The invariant: no input — random bytes, malformed JSON, embedded
+//! NULs, stray JSON-RPC — should panic or kill a connection. Every bad
+//! line is either answered or skipped, and the server keeps going.
 
-use mneme::mcp::jsonrpc::{ParseError, parse_inbound};
-use mneme::mcp::transport::stdio::{FrameError, MAX_FRAME_BYTES, StdioTransport};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mneme::mcp::jsonrpc::parse_inbound;
+use mneme::mcp::resources::ResourceRegistry;
+use mneme::mcp::server::Server;
+use mneme::mcp::tools::ToolRegistry;
+use mneme::storage::memory_impl::MemoryStorage;
 use proptest::prelude::*;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+/// Feed `garbage` (one line per chunk) to a fresh rmcp-served
+/// connection, then a valid `initialize`, and return whether the
+/// `initialize` was answered.
+async fn handshake_survives(garbage: &[Vec<u8>]) -> bool {
+    let server = Server::new(
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ResourceRegistry::new()),
+        MemoryStorage::new(),
+    );
+    let (client, server_io) = tokio::io::duplex(1 << 20);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let task = tokio::spawn(server.run(server_read, server_write));
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut lines = BufReader::new(client_read).lines();
+
+    for chunk in garbage {
+        client_write.write_all(chunk).await.unwrap();
+        client_write.write_all(b"\n").await.unwrap();
+    }
+    let init = json!({"jsonrpc": "2.0", "id": "probe", "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "proptest", "version": "0"}
+    }});
+    let mut line = init.to_string();
+    line.push('\n');
+    if client_write.write_all(line.as_bytes()).await.is_err() {
+        return false;
+    }
+
+    let answered = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if serde_json::from_str::<Value>(&line)
+                .is_ok_and(|v| v["id"] == "probe" && v["result"]["serverInfo"]["name"] == "mneme")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    drop(client_write);
+    drop(lines);
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    answered
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
 
 proptest! {
     /// `parse_inbound` never panics on arbitrary bytes. Either it
@@ -25,95 +88,44 @@ proptest! {
     fn parse_inbound_never_panics_on_text(s in "\\PC{0,256}") {
         let _ = parse_inbound(s.as_bytes());
     }
+}
 
-    /// The transport's read loop never panics on arbitrary input.
-    /// Each line is processed independently; bad lines surface as
-    /// errors but do not corrupt state for subsequent reads.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Random byte lines before the handshake never stop the server
+    /// from answering it.
     #[test]
-    fn transport_read_loop_never_panics(
+    fn garbage_bytes_never_kill_the_connection(
         chunks in proptest::collection::vec(
-            proptest::collection::vec(any::<u8>(), 0..128),
-            0..16,
+            proptest::collection::vec(any::<u8>().prop_filter("no newline", |b| *b != b'\n'), 0..128),
+            0..12,
         )
     ) {
-        let mut input: Vec<u8> = Vec::new();
-        for c in &chunks {
-            input.extend_from_slice(c);
-            input.push(b'\n');
-        }
-        // Run on a current-thread runtime per case (cheap; proptest is sync).
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let mut t = StdioTransport::new(input.as_slice(), Vec::<u8>::new());
-            // Read up to N+1 frames, expecting EOF eventually.
-            for _ in 0..(chunks.len() + 1) {
-                match t.read_frame().await {
-                    Ok(_frame) => {}
-                    Err(FrameError::Eof) => break,
-                    Err(FrameError::Oversize { .. }) => {} // never occurs at these sizes
-                    Err(FrameError::Io(_)) => break,
-                }
-            }
-        });
+        prop_assert!(runtime().block_on(handshake_survives(&chunks)));
     }
 
-    /// Combine: every successful frame either parses to a JSON-RPC
-    /// message or yields a typed parse error. No panics.
+    /// Same, for lines that are text or almost-JSON-RPC, which get
+    /// further into rmcp's decoder than random bytes do.
     #[test]
-    fn transport_then_parser_never_panics(
-        chunks in proptest::collection::vec(
-            proptest::collection::vec(any::<u8>(), 0..96),
+    fn near_json_rpc_never_kills_the_connection(
+        lines in proptest::collection::vec(
+            prop_oneof![
+                "\\PC{0,64}".prop_map(String::into_bytes),
+                Just(br#"{"jsonrpc":"2.0"}"#.to_vec()),
+                Just(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#.to_vec()),
+                Just(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec()),
+                Just(br#"{"jsonrpc":"2.0","id":null,"result":{}}"#.to_vec()),
+                Just(br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#.to_vec()),
+                Just(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\x00\"}".to_vec()),
+            ],
             0..8,
         )
     ) {
-        let mut input: Vec<u8> = Vec::new();
-        for c in &chunks {
-            input.extend_from_slice(c);
-            input.push(b'\n');
-        }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let mut t = StdioTransport::new(input.as_slice(), Vec::<u8>::new());
-            loop {
-                match t.read_frame().await {
-                    Ok(frame) => {
-                        match parse_inbound(&frame) {
-                            Ok(_) | Err(ParseError::InvalidJson(_)) => {}
-                            Err(_) => {} // any other parse error is fine; not a panic
-                        }
-                    }
-                    Err(FrameError::Eof) => break,
-                    Err(_) => break,
-                }
-            }
-        });
-    }
-
-    /// Oversize handling: a giant pre-newline blob followed by a
-    /// normal frame must yield `Oversize` and *not* lose the next
-    /// frame (the regression we fixed earlier).
-    #[test]
-    fn oversize_then_normal_frame_resyncs(extra in 1usize..1024) {
-        let big_size = MAX_FRAME_BYTES + extra;
-        let mut input = vec![b'a'; big_size];
-        input.push(b'\n');
-        input.extend_from_slice(b"ok\n");
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let mut t = StdioTransport::new(input.as_slice(), Vec::<u8>::new());
-            let first = t.read_frame().await;
-            let is_oversize = matches!(first, Err(FrameError::Oversize { .. }));
-            prop_assert!(is_oversize);
-            let second = t.read_frame().await.unwrap();
-            prop_assert_eq!(second, b"ok".to_vec());
-            Ok(())
-        }).unwrap();
+        let lines: Vec<Vec<u8>> = lines
+            .into_iter()
+            .map(|l| l.into_iter().filter(|b| *b != b'\n').collect())
+            .collect();
+        prop_assert!(runtime().block_on(handshake_survives(&lines)));
     }
 }

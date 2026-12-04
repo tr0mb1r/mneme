@@ -77,9 +77,10 @@ impl Tool for SwitchScope {
             .map_err(|e| ToolError::InvalidArguments(e.to_owned()))?;
         let new = self.scope_state.current();
 
-        Ok(ToolResult::text(format!(
-            "scope changed: {previous} -> {new}"
-        )))
+        Ok(
+            ToolResult::text(format!("scope changed: {previous} -> {new}"))
+                .with_structured(json!({ "previous_scope": previous, "scope": new })),
+        )
     }
 }
 
@@ -95,6 +96,16 @@ mod tests {
         let crate::mcp::tools::ContentBlock::Text(text) = &res.content[0];
         assert!(text.contains("personal -> work"));
         assert_eq!(state.current(), "work");
+    }
+
+    #[tokio::test]
+    async fn structured_reports_previous_and_new_scope() {
+        let t = SwitchScope::new(ScopeState::new("personal"));
+        let res = t.invoke(json!({ "scope": "work" })).await.unwrap();
+        assert_eq!(
+            res.structured.unwrap(),
+            json!({ "previous_scope": "personal", "scope": "work" })
+        );
     }
 
     #[tokio::test]

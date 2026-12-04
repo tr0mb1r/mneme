@@ -33,7 +33,16 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Face, which both blows up CI runtime and flakes when the network
 /// hiccups. The stub embedder is documented in `src/embed/stub.rs`.
 fn spawn_isolated() -> (tokio::process::Child, TempDir) {
+    spawn_isolated_with_config("")
+}
+
+/// As [`spawn_isolated`], with `config_toml` written to
+/// `<root>/config.toml` before the server starts.
+fn spawn_isolated_with_config(config_toml: &str) -> (tokio::process::Child, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
+    if !config_toml.is_empty() {
+        std::fs::write(tmp.path().join("config.toml"), config_toml).expect("write config");
+    }
     let child = Command::new(BINARY)
         .arg("run")
         .env("MNEME_LOG", "off")
@@ -167,6 +176,10 @@ async fn full_mcp_handshake_and_tool_calls() {
     let rem = client.recv().await;
     let text = rem["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("stored memory "));
+    assert_eq!(
+        rem["result"]["structuredContent"]["id"],
+        rem["result"]["_meta"]["id"]
+    );
 
     // 5. tools/call recall
     client
@@ -264,7 +277,7 @@ async fn full_mcp_handshake_and_tool_calls() {
 }
 
 #[tokio::test]
-async fn malformed_json_returns_parse_error_then_continues() {
+async fn malformed_json_is_skipped_and_the_connection_continues() {
     let (mut child, _tmp) = spawn_isolated();
 
     let mut client = Client {
@@ -273,21 +286,26 @@ async fn malformed_json_returns_parse_error_then_continues() {
         line_buf: String::new(),
     };
 
-    // Send garbage, then a valid initialize.
+    // Send garbage, then a valid initialize. rmcp drops a line that is
+    // not JSON-RPC without answering it; what matters is that the
+    // connection survives and the next frame is served.
     client.stdin.write_all(b"{not json\n").await.unwrap();
     client.stdin.flush().await.unwrap();
-    let parse_err = client.recv().await;
-    assert_eq!(parse_err["error"]["code"], -32700);
 
     client
         .send(&json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-06-18" }
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "e2e", "version": "0.0.1" }
+            }
         }))
         .await;
     let init = client.recv().await;
+    assert_eq!(init["id"], 1);
     assert_eq!(init["result"]["serverInfo"]["name"], "mneme");
 
     drop(client.stdin);
@@ -295,7 +313,7 @@ async fn malformed_json_returns_parse_error_then_continues() {
 }
 
 #[tokio::test]
-async fn pre_initialize_request_returns_not_initialized() {
+async fn pre_initialize_request_is_refused_without_closing() {
     let (mut child, _tmp) = spawn_isolated();
 
     let mut client = Client {
@@ -311,8 +329,28 @@ async fn pre_initialize_request_returns_not_initialized() {
             "method": "tools/list"
         }))
         .await;
+    // Before `initialize` the server can't tell a forgetful legacy
+    // client from a stateless 2026-07-28 one, so it refuses the request
+    // for lacking 2026-07-28 request metadata (-32602) and keeps the
+    // connection open for a proper handshake.
     let resp = client.recv().await;
-    assert_eq!(resp["error"]["code"], -32002);
+    assert_eq!(resp["id"], 1);
+    assert_eq!(resp["error"]["code"], -32602);
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "e2e", "version": "0.0.1" }
+            }
+        }))
+        .await;
+    let init = client.recv().await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "mneme");
 
     drop(client.stdin);
     let _ = timeout(Duration::from_secs(5), child.wait()).await.unwrap();
@@ -372,7 +410,8 @@ async fn auto_context_folds_in_remembered_memories() {
         "session template missing: {listed:?}"
     );
     assert!(
-        listed.contains(&"mneme://context{?q,scope,limit,kinds,exclude_kinds}"),
+        listed
+            .contains(&"mneme://context{?q,scope,limit,kinds,exclude_kinds,max_tokens,max_chars}"),
         "context template missing: {listed:?}"
     );
 
@@ -564,7 +603,12 @@ async fn recall_honours_tags_and_similarity_floor() {
 
 /// Spawn a server and complete the MCP handshake.
 async fn connected() -> (tokio::process::Child, TempDir, Client) {
-    let (mut child, tmp) = spawn_isolated();
+    connected_with_config("").await
+}
+
+/// [`connected`] with a `config.toml` in place first.
+async fn connected_with_config(config_toml: &str) -> (tokio::process::Child, TempDir, Client) {
+    let (mut child, tmp) = spawn_isolated_with_config(config_toml);
     let mut client = Client {
         stdin: child.stdin.take().unwrap(),
         stdout: BufReader::new(child.stdout.take().unwrap()),
@@ -783,7 +827,10 @@ async fn kind_and_type_with_different_values_is_invalid_params() {
 /// timeline.
 #[tokio::test]
 async fn forget_leaves_no_copy_of_the_content_on_the_timeline() {
-    let (mut child, _tmp, mut client) = connected().await;
+    // `full` keeps the content in the rows, which is what this test needs
+    // to prove `forget` removes (the default, `ids`, never stores it).
+    let (mut child, _tmp, mut client) =
+        connected_with_config("[episodic]\nlog_tool_call_values = \"full\"\n").await;
     let first = "Mira's locker combination is 31-07-44 at the Riverside gym";
     let second = "Mira's locker combination changed to 08-19-62, same gym";
 
@@ -882,6 +929,25 @@ async fn read_only_tool_calls_leave_the_working_turn_count_unchanged() {
         before + 1
     );
 
+    drop(client.stdin);
+    let _ = timeout(Duration::from_secs(5), child.wait()).await.unwrap();
+}
+
+/// `switch_scope` files its own row under the scope it left, and the new
+/// scope does not appear in `list_scopes` until something is stored there.
+#[tokio::test]
+async fn switch_scope_alone_does_not_add_a_scope() {
+    let (mut child, _tmp, mut client) = connected().await;
+    let before = client.call_json(10, "list_scopes", json!({})).await;
+
+    let resp = client
+        .call(11, "switch_scope", json!({ "scope": "brand-new-scope" }))
+        .await;
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+
+    let after = client.call_json(12, "list_scopes", json!({})).await;
+    assert_eq!(after, before, "switching alone must not create a scope");
+    assert!(!after.to_string().contains("brand-new-scope"), "{after}");
     drop(client.stdin);
     let _ = timeout(Duration::from_secs(5), child.wait()).await.unwrap();
 }

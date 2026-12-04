@@ -63,11 +63,13 @@ work that the agent would otherwise forget.**
 | Auto-context | — | `mneme://context` | All four layers, packed to a token budget |
 | Diagnostics | `stats`, `list_scopes`, `export`, `switch_scope` | `mneme://stats` | — |
 
-The mneme MCP server speaks JSON-RPC against MCP protocol `2025-06-18`,
+The mneme MCP server negotiates MCP protocol `2024-11-05` through
+`2026-07-28` (stateless over HTTP for 2026-07-28 clients) via the
+official Rust SDK, `rmcp`,
 advertises a focused MCP tool and resource surface (see
 [`book/src/mcp-surface.md`](book/src/mcp-surface.md) for the
-authoritative inventory), and survives malformed JSON, oversize
-frames, and EOF cleanly. Real BGE-M3 / MiniLM embeddings via `candle`,
+authoritative inventory), and survives malformed input and EOF
+cleanly. Real BGE-M3 / MiniLM embeddings via `candle`,
 HNSW recall via `instant-distance`, atomic snapshots, WAL crash-recovery,
 schema migration, and `mneme backup` / `mneme restore` round-trips are
 all in place. v1.1 adds **daemon mode** (`mneme daemon` + `mneme client`

@@ -12,7 +12,7 @@ the way, and a checklist for verifying your own setup.
 
 | Need | Hermes on its own | With mneme |
 |---|---|---|
-| Rules that must hold every session | `memory` has a 2,200-character budget; a handful of real operating rules does not fit | Pinned rules (`pin`), unlimited, loaded whole at the start of every session and after every compaction |
+| Rules that must hold every session | `memory` has a 2,200-character budget; a handful of real operating rules does not fit | Pinned rules (`pin`), unlimited, loaded whole at the start of every session and after every compaction, and editable in place with `update` (the id is kept) |
 | Surviving context compaction | The compressed summary drops detail; what was decided an hour ago can be gone | The context hook reloads pins, relevant memories and recent events on the first turn after compression, and records Hermes' own compaction summary as a `summary` event |
 | Finding something without the exact words | `chat_history_lookup` finds text you already know how to search for | `recall` combines meaning (embeddings) with exact keywords (BM25), so both a loosely worded question and an exact file name or id find the right entry |
 | Facts that change | Old and new versions sit side by side | `supersedes` retires the old memory; `recall` returns the current one |
@@ -26,8 +26,8 @@ A store after a week of daily use looks like this: 50 facts,
 
 ## What we tightened from running it
 
-Day-to-day use surfaced rough edges. All of these are fixed in 1.5.0; see
-the changelog for detail.
+Day-to-day use surfaced rough edges. The first rows were fixed in 1.5.0 and
+1.6.0; the rows marked (1.7) in 1.7.0. See the changelog for detail.
 
 | Symptom | Cause | Fix |
 |---|---|---|
@@ -42,6 +42,10 @@ the changelog for detail.
 | `keyword` search and `supersedes` went unused | Hermes loads MCP tools on demand, so the agent learns features from the skill text and the session-start block, not from tool schemas | The hook's footer and the `mneme` skill name both features |
 | A "secrets never go into mneme" rule was advice only | Nothing enforced it | Writes are scanned for credential shapes |
 | Scope changes didn't stick | The scope is per MCP session and resets on reconnect | `switch_scope` says so in its reply |
+| (1.7) Changing a pinned rule meant pin, unpin, then repointing everything that cited the old id | `update` did not reach pins | `update` edits a pin's `content`, `tags` and `scope` in place and keeps its id |
+| (1.7) A reset scope went unnoticed | Writes without `scope` landed wherever the session was | Every write reply has `structuredContent` with the id and `current_scope`; the skill says to pass `scope` on every write and check `current_scope` |
+| (1.7) The timeline was about 70% `tool_call` rows, filed under `global` and visible in `list_scopes` | Auto-logged rows used the session scope and counted as scope usage | Rows use the call's scope, `list_scopes` ignores them, `log_tool_call_values` defaults to `ids`, and `[consolidation] auto_kinds_ttl_days` can expire them |
+| (1.7) An unmapped thread loaded every scope's pins | The map had no entry, so the hook read unscoped | `--default-scope` and one stderr line per run naming the thread (or saying the payload has no thread id); `--max-chars` now sheds events and memories in balance |
 
 Two lessons carried into the code. A feature the agent cannot discover
 does not exist, so the skill text and the session-start block are part of

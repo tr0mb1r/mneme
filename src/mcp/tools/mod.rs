@@ -159,6 +159,9 @@ pub struct ToolResult {
     pub content: Vec<ContentBlock>,
     pub is_error: bool,
     pub meta: Option<Value>,
+    /// MCP `structuredContent`: a JSON object a client can read without
+    /// parsing the reply text. Only successful writes carry one.
+    pub structured: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +183,7 @@ impl ToolResult {
             content: vec![ContentBlock::Text(s.into())],
             is_error: false,
             meta: None,
+            structured: None,
         }
     }
 
@@ -205,6 +209,19 @@ impl ToolResult {
         self
     }
 
+    /// Attach `structuredContent`. Objects shallow-merge into any already
+    /// set (later keys win); a non-object value replaces it.
+    pub fn with_structured(mut self, value: Value) -> Self {
+        self.structured = match (self.structured.take(), value) {
+            (Some(Value::Object(mut old)), Value::Object(new)) => {
+                old.extend(new);
+                Some(Value::Object(old))
+            }
+            (_, new) => Some(new),
+        };
+        self
+    }
+
     pub fn with_error(mut self) -> Self {
         self.is_error = true;
         self
@@ -217,6 +234,9 @@ impl ToolResult {
         });
         if let Some(m) = &self.meta {
             v["_meta"] = m.clone();
+        }
+        if let Some(s) = &self.structured {
+            v["structuredContent"] = s.clone();
         }
         v
     }
@@ -362,6 +382,7 @@ impl ToolRegistry {
         r.register(Arc::new(
             update::Update::new(Arc::clone(&semantic))
                 .with_episodic(Arc::clone(&episodic))
+                .with_procedural(Arc::clone(&procedural))
                 .with_max_chars(max_remember_chars)
                 .with_secret_guard(secrets),
         ));
@@ -668,6 +689,25 @@ pub(crate) fn parse_supersedes(v: Option<&Value>) -> Result<Vec<crate::ids::Memo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_is_emitted_only_when_set() {
+        let plain = ToolResult::text("hi").to_json();
+        assert!(plain.get("structuredContent").is_none());
+        let v = ToolResult::text("hi")
+            .with_structured(json!({"id": "x"}))
+            .to_json();
+        assert_eq!(v["structuredContent"], json!({"id": "x"}));
+        assert_eq!(v["content"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn with_structured_shallow_merges_and_later_keys_win() {
+        let r = ToolResult::text("hi")
+            .with_structured(json!({"a": 1, "b": {"x": 1}}))
+            .with_structured(json!({"b": 2, "c": 3}));
+        assert_eq!(r.structured.unwrap(), json!({"a": 1, "b": 2, "c": 3}));
+    }
     use crate::embed::Embedder;
     use crate::embed::stub::StubEmbedder;
     use crate::storage::Storage;

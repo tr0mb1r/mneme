@@ -68,7 +68,8 @@ per-agent installer **`mneme init <agent>`** wired for `claude-code`,
 `claude-desktop`, `cursor`, and `opencode` (v1.4 adds `hermes`), content **size guardrails**
 with a first-boot upgrade audit, and the v1.0 → v1.1 **migration test**
 as a release gate. `mneme run` is still the single-host stdio fallback.
-MCP protocol version `2025-06-18`.
+MCP protocol versions `2024-11-05` through `2026-07-28`, negotiated by
+`rmcp`.
 
 ## Where to next
 

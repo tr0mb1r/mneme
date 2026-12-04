@@ -1,32 +1,31 @@
-//! MCP dispatch loop.
+//! MCP session state and method handlers.
 //!
-//! Reads JSON-RPC frames from a transport, routes by method, writes
-//! responses back. The loop is single-tasked: handlers run in-line on
-//! the same task that read the frame. This is fine for v0.1 because
-//! handlers are sub-millisecond stubs. Phase 3 will spawn handler
-//! tasks once we have I/O-bound work like embedding.
+//! [`McpSession`] holds one client's protocol-independent state (the
+//! registries, its scope cell, its working session) and every method
+//! handler, as JSON in and JSON out. rmcp drives it for every real
+//! transport through [`MnemeHandler`](super::handler::MnemeHandler),
+//! which owns framing, the `initialize` lifecycle and version
+//! negotiation. [`McpSession::handle_frame`] is the in-process entry
+//! point for tests and embedders that hand it raw JSON-RPC frames; it
+//! keeps the old lenient lifecycle (a request before `initialize` gets
+//! `-32002`).
 //!
-//! Per the MCP lifecycle spec:
-//!   1. client → `initialize` request
-//!   2. server → `initialize` response (advertises capabilities)
-//!   3. client → `notifications/initialized`
-//!   4. arbitrary requests/responses until either side closes
-//!
-//! We do not enforce strict ordering: a request before `initialize`
-//! returns `-32002` (server not initialized) so misbehaving clients
-//! get a clear error rather than corrupted state.
+//! [`Server`] runs one session over a byte stream: stdin/stdout, or a
+//! connection on the daemon's Unix socket.
 
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::jsonrpc::{Id, Inbound, ParseError, Request, Response, error_codes, parse_inbound};
+use super::handler::MnemeHandler;
+use super::jsonrpc::{
+    ErrorObject, Id, Inbound, ParseError, Request, Response, error_codes, parse_inbound,
+};
 use super::resources::{
     ResourceError, ResourceRegistry, descriptor_to_json as resource_to_json,
     template_descriptor_to_json as resource_template_to_json,
 };
 use super::tools::{ToolRegistry, descriptor_to_json as tool_to_json};
-use super::transport::stdio::{FrameError, StdioTransport};
 use super::{PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
 use crate::config::AutoLogToolCalls;
 use crate::memory::checkpoint_scheduler::CheckpointScheduler;
@@ -55,8 +54,9 @@ const SERVER_NOT_INITIALIZED: i32 = -32002;
 /// response the caller receives.
 pub(crate) const FAILED_MESSAGE_CAP: usize = 500;
 
-pub struct Server<R, W> {
-    transport: StdioTransport<R, W>,
+/// One MCP connection over a byte stream (stdio, a Unix socket),
+/// served by rmcp through [`MnemeHandler`].
+pub struct Server {
     session: McpSession,
 }
 
@@ -257,18 +257,48 @@ impl McpSession {
                 SERVER_NOT_INITIALIZED,
                 format!("server not initialized; got {method}"),
             ),
-            "tools/list" => self.handle_tools_list(id),
-            "tools/call" => self.handle_tools_call(id, req.params).await,
-            "resources/list" => self.handle_resources_list(id),
-            "resources/templates/list" => self.handle_resource_templates_list(id),
-            "resources/read" => self.handle_resources_read(id, req.params).await,
-            "prompts/list" => Response::success(id, json!({ "prompts": [] })),
+            method => match self.call(method, req.params).await {
+                Ok(result) => Response::success(id, result),
+                Err(error) => Response::from_error(id, error),
+            },
+        }
+    }
+
+    /// Run one post-handshake MCP method and return its JSON result or
+    /// JSON-RPC error. The single routing table both entry points share:
+    /// [`handle_frame`](Self::handle_frame) for in-process drivers, and
+    /// the rmcp handler (`crate::mcp::handler`) for every real
+    /// transport, which owns the lifecycle and version negotiation.
+    pub async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, ErrorObject> {
+        let resp = match method {
+            "tools/list" => self.handle_tools_list(Id::Null),
+            "tools/call" => self.handle_tools_call(Id::Null, params).await,
+            "resources/list" => self.handle_resources_list(Id::Null),
+            "resources/templates/list" => self.handle_resource_templates_list(Id::Null),
+            "resources/read" => self.handle_resources_read(Id::Null, params).await,
+            "prompts/list" => Response::success(Id::Null, json!({ "prompts": [] })),
             method => Response::error(
-                id,
+                Id::Null,
                 error_codes::METHOD_NOT_FOUND,
                 format!("method not found: {method}"),
             ),
+        };
+        match resp.error {
+            Some(error) => Err(error),
+            None => Ok(resp.result.unwrap_or_else(|| json!({}))),
         }
+    }
+
+    /// Whether `[scopes] derive_from_roots` is on for this connection.
+    pub fn derives_scope_from_roots(&self) -> bool {
+        self.derive_scope_from_roots
+    }
+
+    /// Set the connection's default scope from a `roots` array as the
+    /// client reported it (`roots/list` result or `initialize` params).
+    /// Same rules as the handshake path; a no-op when the feature is off.
+    pub fn apply_roots(&self, roots: &Value) {
+        self.apply_roots_scope(Some(&json!({ "roots": roots })));
     }
 
     async fn handle_initialize(&self, id: Id, params: Option<Value>) -> Response {
@@ -414,19 +444,13 @@ impl McpSession {
     }
 }
 
-impl<R, W> Server<R, W>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
+impl Server {
     pub fn new(
-        transport: StdioTransport<R, W>,
         tools: Arc<ToolRegistry>,
         resources: Arc<ResourceRegistry>,
         storage: Arc<dyn Storage>,
     ) -> Self {
         Self {
-            transport,
             session: McpSession::new(tools, resources, storage),
         }
     }
@@ -463,32 +487,46 @@ where
         self
     }
 
-    /// Run until the peer closes stdin (EOF) or sends `shutdown`.
-    pub async fn run(&mut self) -> anyhow::Result<()> {
-        loop {
-            let frame = match self.transport.read_frame().await {
-                Ok(f) => f,
-                Err(FrameError::Eof) => {
-                    tracing::info!("peer closed stdin, shutting down");
-                    return Ok(());
-                }
-                Err(FrameError::Oversize { cap }) => {
-                    tracing::warn!(cap, "discarded oversize frame");
-                    continue;
-                }
-                Err(FrameError::Io(e)) => return Err(e.into()),
-            };
-
-            if let Some(resp) = self.session.handle_frame(&frame).await {
-                self.send(&resp).await?;
-            }
-        }
+    /// Serve newline-delimited JSON-RPC over `reader`/`writer` (stdio or
+    /// a Unix-socket connection) until the peer closes its end, then
+    /// [`close`](McpSession::close) the session.
+    pub async fn run<R, W>(self, reader: R, writer: W) -> anyhow::Result<()>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+        W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        let session = Arc::new(self.session);
+        let result = serve_connection(Arc::clone(&session), reader, writer).await;
+        session.close().await;
+        result
     }
+}
 
-    async fn send(&self, resp: &Response) -> anyhow::Result<()> {
-        let bytes = serde_json::to_vec(resp)?;
-        self.transport.write_frame(&bytes).await?;
-        Ok(())
+/// Run one MCP connection over a byte stream with rmcp, returning when
+/// the peer disconnects.
+pub async fn serve_connection<R, W>(
+    session: Arc<McpSession>,
+    reader: R,
+    writer: W,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    use rmcp::ServiceExt as _;
+    use rmcp::service::ServerInitializeError;
+
+    match MnemeHandler::fixed(session).serve((reader, writer)).await {
+        Ok(running) => {
+            let reason = running.waiting().await?;
+            tracing::info!(?reason, "peer closed the connection, shutting down");
+            Ok(())
+        }
+        Err(ServerInitializeError::ConnectionClosed(_)) => {
+            tracing::info!("peer closed the connection before initializing");
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!("MCP handshake failed: {e}")),
     }
 }
 
@@ -525,9 +563,7 @@ mod tests {
         ));
         let cold = ColdArchive::new(tmp.path());
 
-        let transport = StdioTransport::new(input, Vec::<u8>::new());
-        let mut server = Server::new(
-            transport,
+        let server = Server::new(
             Arc::new(ToolRegistry::defaults(
                 Arc::clone(&semantic),
                 Arc::clone(&procedural),
@@ -547,10 +583,8 @@ mod tests {
             )),
             storage,
         );
-        server.run().await.unwrap();
-        let bytes = server.transport.into_writer();
-        // `tmp` stays alive until end-of-scope — drop after parsing.
-        let out = parse_lines(&bytes);
+        let out = run_session(server, input).await;
+        // `tmp` stays alive until the session has ended.
         drop(tmp);
         out
     }
@@ -606,12 +640,53 @@ mod tests {
         (tools, resources, storage, tmp)
     }
 
-    fn parse_lines(bytes: &[u8]) -> Vec<Value> {
-        bytes
-            .split(|&b| b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice(line).expect("server emitted invalid JSON"))
-            .collect()
+    /// Serve `input` (newline-delimited frames) through rmcp the way a
+    /// well-behaved client would: one frame at a time, waiting for the
+    /// reply to each request before sending the next. Terse test
+    /// handshakes get the `capabilities` and `clientInfo` rmcp requires.
+    /// Returns every frame the server wrote, in order.
+    async fn run_session(server: Server, input: &[u8]) -> Vec<Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server_io) = tokio::io::duplex(1 << 20);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let task = tokio::spawn(server.run(server_read, server_write));
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(client_read).lines();
+        let mut out = Vec::new();
+        for raw in input.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let Ok(mut frame) = serde_json::from_slice::<Value>(raw) else {
+                // Not JSON: hand it over as is; rmcp answers nothing.
+                client_write.write_all(raw).await.unwrap();
+                client_write.write_all(b"\n").await.unwrap();
+                continue;
+            };
+            if frame["method"] == "initialize" {
+                let params = frame["params"].as_object_mut().expect("initialize params");
+                params.entry("capabilities").or_insert_with(|| json!({}));
+                params
+                    .entry("clientInfo")
+                    .or_insert_with(|| json!({"name": "t", "version": "0"}));
+            }
+            let mut line = serde_json::to_string(&frame).unwrap();
+            line.push('\n');
+            client_write.write_all(line.as_bytes()).await.unwrap();
+            if frame.get("id").is_some() && frame.get("method").is_some() {
+                let reply =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line())
+                        .await
+                        .expect("server did not reply in time")
+                        .unwrap()
+                        .expect("server closed the stream");
+                out.push(serde_json::from_str(&reply).expect("server emitted invalid JSON"));
+            }
+        }
+        client_write.shutdown().await.unwrap();
+        drop(client_write);
+        while let Ok(Some(line)) = lines.next_line().await {
+            out.push(serde_json::from_str(&line).expect("server emitted invalid JSON"));
+        }
+        task.await.unwrap().unwrap();
+        out
     }
 
     fn req(id: i64, method: &str, params: Value) -> String {
@@ -673,9 +748,18 @@ mod tests {
 
     #[tokio::test]
     async fn before_initialize_returns_error() {
+        // Over a real transport rmcp can't tell a request sent before
+        // `initialize` from a stateless 2026-07-28 request missing its
+        // metadata, and refuses it as the latter.
         let input = req_no_params(1, "tools/list");
         let out = drive(input.as_bytes()).await;
-        assert_eq!(out[0]["error"]["code"], SERVER_NOT_INITIALIZED);
+        assert_eq!(out[0]["error"]["code"], error_codes::INVALID_PARAMS);
+
+        // The in-process entry point keeps its own latch.
+        let (tools, resources, storage, _tmp) = bare_registries();
+        let session = McpSession::new(tools, resources, storage);
+        let resp = session.handle_frame(input.as_bytes()).await.unwrap();
+        assert_eq!(resp.error.unwrap().code, SERVER_NOT_INITIALIZED);
     }
 
     #[tokio::test]
@@ -741,7 +825,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_json_returns_parse_error_and_continues() {
+    async fn malformed_json_is_skipped_and_the_connection_continues() {
         let mut input = String::from("{ not json\n");
         input.push_str(&req(
             1,
@@ -749,9 +833,15 @@ mod tests {
             json!({"protocolVersion": "2025-06-18"}),
         ));
         let out = drive(input.as_bytes()).await;
-        assert_eq!(out[0]["error"]["code"], error_codes::PARSE_ERROR);
-        assert_eq!(out[0]["id"], Value::Null);
-        assert!(out[1]["result"]["protocolVersion"].is_string());
+        // rmcp skips a line that isn't JSON-RPC without answering it.
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0]["result"]["protocolVersion"].is_string());
+
+        // The in-process entry point still answers with a parse error.
+        let (tools, resources, storage, _tmp) = bare_registries();
+        let session = McpSession::new(tools, resources, storage);
+        let resp = session.handle_frame(b"{ not json").await.unwrap();
+        assert_eq!(resp.error.unwrap().code, error_codes::PARSE_ERROR);
     }
 
     #[tokio::test]
@@ -812,7 +902,9 @@ mod tests {
             .map(|t| t["uriTemplate"].as_str().unwrap())
             .collect();
         assert!(
-            uris.contains(&"mneme://context{?q,scope,limit,kinds,exclude_kinds}"),
+            uris.contains(
+                &"mneme://context{?q,scope,limit,kinds,exclude_kinds,max_tokens,max_chars}"
+            ),
             "got {uris:?}"
         );
         // Templates carry `uriTemplate`, never `uri` — a client keying
@@ -820,29 +912,30 @@ mod tests {
         assert!(templates[0].get("uri").is_none());
     }
 
+    /// Session wired for roots tests: a fresh scope cell at `global`.
+    fn roots_session(derive: bool) -> (McpSession, Arc<ScopeState>, tempfile::TempDir) {
+        let scope_state = crate::scope::ScopeState::new("global");
+        let (tools, resources, storage, tmp) = bare_registries();
+        let mut session = McpSession::new(tools, resources, storage).with_scope_from_roots(derive);
+        session.scope_state = Some(Arc::clone(&scope_state));
+        (session, scope_state, tmp)
+    }
+
+    fn init_frame(params: Value) -> Vec<u8> {
+        req(1, "initialize", params).into_bytes()
+    }
+
     /// Roots-derived scope, the daemon-mode path to per-project memory.
-    /// `initialize` is per-connection, so each host gets its own scope
-    /// off one shared daemon.
+    /// Roots volunteered in the `initialize` params (in-process entry).
     #[tokio::test]
     async fn roots_derive_the_default_scope_when_enabled() {
-        let scope_state = crate::scope::ScopeState::new("global");
-        let mut input = String::new();
-        input.push_str(&req(
-            1,
-            "initialize",
-            json!({
+        let (session, scope_state, _tmp) = roots_session(true);
+        session
+            .handle_frame(&init_frame(json!({
                 "protocolVersion": "2025-06-18",
                 "roots": [{ "uri": "file:///home/user/code/billing-api" }]
-            }),
-        ));
-
-        let transport = StdioTransport::new(input.as_bytes(), Vec::<u8>::new());
-        let (tools, resources, storage, _tmp) = bare_registries();
-        let mut server = Server::new(transport, tools, resources, storage);
-        server.session.scope_state = Some(Arc::clone(&scope_state));
-        server.session.derive_scope_from_roots = true;
-        server.run().await.unwrap();
-
+            })))
+            .await;
         assert_eq!(scope_state.current(), "billing-api");
     }
 
@@ -850,24 +943,14 @@ mod tests {
     /// so a user who never opted in must see no change.
     #[tokio::test]
     async fn roots_are_ignored_when_derivation_is_disabled() {
-        let scope_state = crate::scope::ScopeState::new("global");
-        let mut input = String::new();
-        input.push_str(&req(
-            1,
-            "initialize",
-            json!({
+        let (session, scope_state, _tmp) = roots_session(false);
+        session
+            .handle_frame(&init_frame(json!({
                 "protocolVersion": "2025-06-18",
                 "roots": [{ "uri": "file:///home/user/code/billing-api" }]
-            }),
-        ));
-
-        let transport = StdioTransport::new(input.as_bytes(), Vec::<u8>::new());
-        let (tools, resources, storage, _tmp) = bare_registries();
-        let mut server = Server::new(transport, tools, resources, storage);
-        server.session.scope_state = Some(Arc::clone(&scope_state));
-        // derive_scope_from_roots left at its default of false.
-        server.run().await.unwrap();
-
+            })))
+            .await;
+        session.apply_roots(&json!([{ "uri": "file:///home/user/code/billing-api" }]));
         assert_eq!(scope_state.current(), "global");
     }
 
@@ -875,22 +958,62 @@ mod tests {
     /// default must survive rather than becoming empty.
     #[tokio::test]
     async fn missing_roots_leave_the_default_scope_intact() {
-        let scope_state = crate::scope::ScopeState::new("global");
-        let mut input = String::new();
-        input.push_str(&req(
-            1,
-            "initialize",
-            json!({"protocolVersion": "2025-06-18"}),
-        ));
-
-        let transport = StdioTransport::new(input.as_bytes(), Vec::<u8>::new());
-        let (tools, resources, storage, _tmp) = bare_registries();
-        let mut server = Server::new(transport, tools, resources, storage);
-        server.session.scope_state = Some(Arc::clone(&scope_state));
-        server.session.derive_scope_from_roots = true;
-        server.run().await.unwrap();
-
+        let (session, scope_state, _tmp) = roots_session(true);
+        session
+            .handle_frame(&init_frame(json!({"protocolVersion": "2025-06-18"})))
+            .await;
         assert_eq!(scope_state.current(), "global");
+    }
+
+    /// Over a real transport: a client that declares the `roots`
+    /// capability is asked `roots/list` after `initialized`, and its
+    /// answer sets the connection's default scope.
+    #[tokio::test]
+    async fn roots_list_from_the_client_sets_the_scope() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (session, scope_state, _tmp) = roots_session(true);
+        let server = Server { session };
+        let (client, server_io) = tokio::io::duplex(1 << 16);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let task = tokio::spawn(server.run(server_read, server_write));
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(client_read).lines();
+        let mut send = async |v: Value| {
+            let mut line = v.to_string();
+            line.push('\n');
+            client_write.write_all(line.as_bytes()).await.unwrap();
+        };
+
+        send(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"roots": {"listChanged": false}},
+                "clientInfo": {"name": "t", "version": "0"}
+            }}),
+        )
+        .await;
+        let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init["id"], 1);
+        send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+
+        let ask: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ask["method"], "roots/list", "{ask}");
+        send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {
+            "roots": [{"uri": "file:///home/user/code/billing-api", "name": "billing-api"}]
+        }}))
+        .await;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while scope_state.current() != "billing-api" {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scope was not derived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(client_write);
+        drop(lines);
+        task.await.unwrap().unwrap();
     }
 
     /// Run a read (`recall_recent`), a write (`forget` of a real
@@ -964,9 +1087,7 @@ mod tests {
             json!({"name": "switch_scope", "arguments": {"scope": "work"}}),
         ));
 
-        let transport = StdioTransport::new(input.as_bytes(), Vec::<u8>::new());
-        let mut server = Server::new(
-            transport,
+        let server = Server::new(
             Arc::new(ToolRegistry::defaults(
                 Arc::clone(&semantic),
                 Arc::clone(&procedural),
@@ -993,7 +1114,7 @@ mod tests {
             scope_state,
         )
         .with_auto_log_tool_calls(mode);
-        server.run().await.unwrap();
+        run_session(server, input.as_bytes()).await;
 
         let events = episodic
             .recall_recent(&RecentFilters::default(), 50)
@@ -1108,9 +1229,7 @@ mod tests {
             json!({"name": "remember", "arguments": {"content": "hi"}}),
         ));
 
-        let transport = StdioTransport::new(input.as_bytes(), Vec::<u8>::new());
-        let mut server = Server::new(
-            transport,
+        let server = Server::new(
             Arc::new(ToolRegistry::defaults(
                 Arc::clone(&semantic),
                 Arc::clone(&procedural),
@@ -1136,7 +1255,7 @@ mod tests {
             Arc::clone(&episodic),
             Arc::clone(&scope_state),
         );
-        server.run().await.unwrap();
+        run_session(server, input.as_bytes()).await;
 
         let events = episodic
             .recall_recent(&RecentFilters::default(), 10)
@@ -1201,9 +1320,7 @@ mod tests {
             json!({"name": "no_such_tool", "arguments": {}}),
         ));
 
-        let transport = StdioTransport::new(input.as_bytes(), Vec::<u8>::new());
-        let mut server = Server::new(
-            transport,
+        let server = Server::new(
             Arc::new(ToolRegistry::defaults(
                 Arc::clone(&semantic),
                 Arc::clone(&procedural),
@@ -1229,7 +1346,7 @@ mod tests {
             Arc::clone(&episodic),
             scope_state,
         );
-        server.run().await.unwrap();
+        run_session(server, input.as_bytes()).await;
 
         let events = episodic
             .recall_recent(&RecentFilters::default(), 10)
@@ -1311,9 +1428,7 @@ mod tests {
             json!({"name": "remember", "arguments": { "content": oversized }}),
         ));
 
-        let transport = StdioTransport::new(input.as_bytes(), Vec::<u8>::new());
-        let mut server = Server::new(
-            transport,
+        let server = Server::new(
             Arc::new(ToolRegistry::defaults(
                 Arc::clone(&semantic),
                 Arc::clone(&procedural),
@@ -1339,7 +1454,7 @@ mod tests {
             Arc::clone(&episodic),
             scope_state,
         );
-        server.run().await.unwrap();
+        run_session(server, input.as_bytes()).await;
 
         let events = episodic
             .recall_recent(&RecentFilters::default(), 10)
@@ -1434,9 +1549,7 @@ mod tests {
             }}),
         ));
 
-        let transport = StdioTransport::new(input.as_bytes(), Vec::<u8>::new());
-        let mut server = Server::new(
-            transport,
+        let server = Server::new(
             Arc::new(ToolRegistry::defaults(
                 Arc::clone(&semantic),
                 Arc::clone(&procedural),
@@ -1461,8 +1574,14 @@ mod tests {
             checkpoint_scheduler,
             Arc::clone(&episodic),
             Arc::clone(&scope_state),
-        );
-        server.run().await.unwrap();
+        )
+        // The payload assertions below cover `full` mode; `ids` is the
+        // default since 1.7.
+        .with_dispatch_policy(DispatchPolicy {
+            log_values: crate::config::LogToolCallValues::Full,
+            ..DispatchPolicy::default()
+        });
+        run_session(server, input.as_bytes()).await;
 
         let events = episodic
             .recall_recent(&RecentFilters::default(), 10)

@@ -333,6 +333,37 @@ async fn serve_round_trips_memory_across_sessions() {
 }
 
 #[tokio::test]
+async fn remember_over_http_returns_structured_content() {
+    let tmp = TempDir::new().unwrap();
+    let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let bind = addr.to_string();
+    let mut child = spawn(
+        &["serve", "--bind", &bind],
+        tmp.path(),
+        &[("MNEME_HTTP_TOKEN", TOKEN)],
+    );
+    wait_for_health(addr, &mut child).await;
+    let sid = open_session(addr, TOKEN).await;
+    let rem = call(
+        addr,
+        TOKEN,
+        &sid,
+        2,
+        "tools/call",
+        json!({"name": "remember", "arguments": {"content": "structured over http"}}),
+    )
+    .await;
+    let result = &rem["result"];
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("stored memory "), "{text}");
+    let s = &result["structuredContent"];
+    assert_eq!(s["id"], result["_meta"]["id"], "{result}");
+    assert_eq!(s["deduplicated"], false);
+    assert!(s["current_scope"].is_string(), "{result}");
+    sigterm_and_wait(child).await;
+}
+
+#[tokio::test]
 async fn serve_defaults_to_the_daemon_token_file() {
     let tmp = TempDir::new().unwrap();
     let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
@@ -393,7 +424,7 @@ async fn daemon_with_http_enabled_serves_both_transports() {
         .write_all(format!("MNEME-AUTH: {}\n", token.trim()).as_bytes())
         .await
         .unwrap();
-    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}});
     stream
         .write_all(format!("{init}\n").as_bytes())
         .await
