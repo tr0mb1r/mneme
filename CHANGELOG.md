@@ -12,6 +12,32 @@ the work that landed before automation was wired up.
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/tr0mb1r/mneme/compare/v1.6.0...v1.7.0) - 2026-12-04
+
+### Added
+
+- *(episodic)* expire auto-logged events after [consolidation] auto_kinds_ttl_days; close the previous session at boot after an unclean exit
+- *(tools)* return structuredContent on writes, with id, advisories and current_scope
+- *(hermes)* record compaction summaries in the thread scope with tags, add --default-scope, let mneme://context take a max_chars budget
+- *(init)* keep local hook flags, wrappers and timeout on mneme init hermes --upgrade; add --keep-command
+- *(tools)* update edits pinned rules in place, keeping the id
+- *(mcp)* serve MCP through rmcp 3.12, adding protocol 2026-07-28
+
+### Documentation
+
+- 1.7 notes for the Hermes feedback: pin edits, structured results, scoped auto-log, hook flags
+
+### Fixed
+
+- *(deps)* bump cookie to 0.18.3 and url to 2.5.9 for RUSTSEC-2026-0594 and RUSTSEC-2026-0592
+- *(init)* approve only the installed hook; drop abbreviated managed flags; keep wrappers only with --keep-wrapper
+- *(episodic)* bound TTL cutoffs; close unclean sessions via a boot marker instead of a full scan
+- *(hermes)* name the right thread in the invalid-scope note
+- *(mcp)* keep the reply text authoritative in structuredContent; update context template literals
+- *(hermes)* balanced shedding below the minimums; hook keeps its own budget
+- *(init)* harden hook command merge against crafted config.yaml
+- *(episodic)* file tool_call rows under the call's scope, keep auto kinds out of list_scopes, default log_tool_call_values to ids
+
 ## [1.6.0](https://github.com/tr0mb1r/mneme/compare/v1.5.0...v1.6.0) - 2026-11-15
 
 ### Added
