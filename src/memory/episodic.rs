@@ -283,6 +283,17 @@ fn default_index_kinds() -> Arc<[String]> {
 /// Equal-weight events sort purely by recency.
 pub const DEFAULT_RETRIEVAL_WEIGHT: f32 = 1.0;
 
+/// Event kinds the server writes by itself (ADR-0009): tool-call
+/// mirrors and session boundaries. They record that something happened
+/// in a scope, not that the scope holds anything, so `list_scopes`
+/// ignores them.
+pub const AUTO_LOGGED_KINDS: &[&str] = &[
+    "tool_call",
+    "tool_call_failed",
+    "session_start",
+    "session_end",
+];
+
 /// One row in the episodic hot tier.
 ///
 /// `kind` is a free-form string (e.g. `"tool_call"`, `"user_message"`,
@@ -1128,6 +1139,16 @@ mod tests {
     use super::*;
     use crate::storage::memory_impl::MemoryStorage;
     use serde_json::json;
+
+    #[test]
+    fn auto_logged_kinds_are_excluded_from_auto_context_by_default() {
+        for k in AUTO_LOGGED_KINDS {
+            assert!(
+                crate::orchestrator::DEFAULT_EXCLUDED_KINDS.contains(k),
+                "{k} is auto-logged but not in DEFAULT_EXCLUDED_KINDS"
+            );
+        }
+    }
 
     fn store() -> EpisodicStore {
         let storage: Arc<dyn Storage> = MemoryStorage::new();

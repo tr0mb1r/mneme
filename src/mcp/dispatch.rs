@@ -334,7 +334,7 @@ pub fn tool_call_failed_payload(name: &str, error_kind: &str, message: &str) -> 
 /// protected `turns_total` pre-v0.2.4). Per ADR-0009.
 async fn emit_tool_call_failed(
     episodic: Option<&EpisodicStore>,
-    scope_state: Option<&ScopeState>,
+    scope: Option<&str>,
     auto_log: AutoLogToolCalls,
     tool_name: &str,
     error_kind: &str,
@@ -343,11 +343,10 @@ async fn emit_tool_call_failed(
     if !auto_log.logs_failures() {
         return;
     }
-    if let (Some(episodic), Some(scope_state)) = (episodic, scope_state) {
-        let scope = scope_state.current();
+    if let (Some(episodic), Some(scope)) = (episodic, scope) {
         let payload = tool_call_failed_payload(tool_name, error_kind, message);
         if let Err(e) = episodic
-            .record_json("tool_call_failed", &scope, &payload)
+            .record_json("tool_call_failed", scope, &payload)
             .await
         {
             tracing::warn!(
@@ -356,6 +355,20 @@ async fn emit_tool_call_failed(
                 "failed to record episodic tool_call_failed event"
             );
         }
+    }
+}
+
+/// The scope an auto-logged tool-call row is filed under: the call's own
+/// non-blank string `scope` argument, else `before`, the session scope in
+/// force when the call arrived. `switch_scope` always uses `before` (its
+/// payload already carries the new scope).
+fn event_scope(tool: &str, args: &Value, before: &str) -> String {
+    if tool == "switch_scope" {
+        return before.to_owned();
+    }
+    match args.get("scope").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => s.to_owned(),
+        _ => before.to_owned(),
     }
 }
 
@@ -391,13 +404,15 @@ pub async fn handle_tools_call(
         }
     };
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    // Captured before the call: `switch_scope` changes the session scope.
+    let log_scope: Option<String> = scope_state.map(|s| event_scope(&name, &args, &s.current()));
 
     let tool = match tools.get(&name) {
         Some(t) => t,
         None => {
             emit_tool_call_failed(
                 episodic,
-                scope_state,
+                log_scope.as_deref(),
                 auto_log,
                 &name,
                 "MethodNotFound",
@@ -421,8 +436,15 @@ pub async fn handle_tools_call(
     match outcome {
         Ok(result) if result.is_error => {
             let message = soft_error_message(&result);
-            emit_tool_call_failed(episodic, scope_state, auto_log, &name, "Rejected", &message)
-                .await;
+            emit_tool_call_failed(
+                episodic,
+                log_scope.as_deref(),
+                auto_log,
+                &name,
+                "Rejected",
+                &message,
+            )
+            .await;
             Response::success(id, result.to_json())
         }
         Ok(result) => {
@@ -442,10 +464,11 @@ pub async fn handle_tools_call(
                 session.push_turn("tool", &name);
                 sched.poke();
             }
-            if let (true, Some(episodic), Some(scope_state)) =
-                (auto_log.logs_success(read_only), episodic, scope_state)
-            {
-                let scope = scope_state.current();
+            if let (true, Some(episodic), Some(scope)) = (
+                auto_log.logs_success(read_only),
+                episodic,
+                log_scope.as_deref(),
+            ) {
                 let mut payload = tool_call_payload(&name, &args);
                 if has_secret_advisory(&result) {
                     redact_flagged_content(&mut payload);
@@ -463,7 +486,7 @@ pub async fn handle_tools_call(
                 // Last, so the hash is never taken of content the secret
                 // guard already removed.
                 let payload = apply_log_values(policy.log_values, payload);
-                if let Err(e) = episodic.record_json("tool_call", &scope, &payload).await {
+                if let Err(e) = episodic.record_json("tool_call", scope, &payload).await {
                     tracing::warn!(
                         error = %e,
                         tool = %name,
@@ -476,7 +499,7 @@ pub async fn handle_tools_call(
         Err(ToolError::InvalidArguments(msg)) => {
             emit_tool_call_failed(
                 episodic,
-                scope_state,
+                log_scope.as_deref(),
                 auto_log,
                 &name,
                 "InvalidArguments",
@@ -486,11 +509,27 @@ pub async fn handle_tools_call(
             Response::error(id, error_codes::INVALID_PARAMS, msg)
         }
         Err(ToolError::NotFound(msg)) => {
-            emit_tool_call_failed(episodic, scope_state, auto_log, &name, "NotFound", &msg).await;
+            emit_tool_call_failed(
+                episodic,
+                log_scope.as_deref(),
+                auto_log,
+                &name,
+                "NotFound",
+                &msg,
+            )
+            .await;
             Response::error(id, error_codes::METHOD_NOT_FOUND, msg)
         }
         Err(ToolError::Internal(msg)) => {
-            emit_tool_call_failed(episodic, scope_state, auto_log, &name, "Internal", &msg).await;
+            emit_tool_call_failed(
+                episodic,
+                log_scope.as_deref(),
+                auto_log,
+                &name,
+                "Internal",
+                &msg,
+            )
+            .await;
             Response::error(id, error_codes::INTERNAL_ERROR, msg)
         }
     }
@@ -528,7 +567,15 @@ mod tests {
 
     impl Rig {
         fn new(secrets: SecretsMode, auto_log: AutoLogToolCalls) -> Self {
-            Self::with_policy(secrets, auto_log.into())
+            // Full values, so the content-redaction tests exercise the
+            // mode that keeps content (the config default is `ids`).
+            Self::with_policy(
+                secrets,
+                DispatchPolicy {
+                    log_values: LogToolCallValues::Full,
+                    ..auto_log.into()
+                },
+            )
         }
 
         fn with_policy(secrets: SecretsMode, policy: DispatchPolicy) -> Self {
@@ -1094,13 +1141,10 @@ mod tests {
         assert_no_trace(&rig, SECRET_V2).await;
     }
 
-    /// `full` is the default and is what every other test here runs under.
+    /// `ids` is the default; `full` changes nothing and is opt-in.
     #[test]
-    fn full_mode_is_the_default_and_changes_nothing() {
-        assert_eq!(
-            DispatchPolicy::default().log_values,
-            LogToolCallValues::Full
-        );
+    fn ids_mode_is_the_default() {
+        assert_eq!(DispatchPolicy::default().log_values, LogToolCallValues::Ids);
         let payload = json!({"tool": "remember", "content": "x", "kind": "fact"});
         assert_eq!(
             apply_log_values(LogToolCallValues::Full, payload.clone()),
@@ -1108,6 +1152,63 @@ mod tests {
         );
         let from_config = DispatchPolicy::from_config(&Config::default());
         assert_eq!(from_config, DispatchPolicy::default());
+    }
+
+    #[test]
+    fn event_scope_prefers_a_string_scope_argument() {
+        let e = |t: &str, a: Value| event_scope(t, &a, "work");
+        assert_eq!(e("remember", json!({"scope": "private"})), "private");
+        assert_eq!(e("remember", json!({"scope": "  "})), "work");
+        assert_eq!(e("remember", json!({"scope": ["a", "b"]})), "work");
+        assert_eq!(e("recall", json!({})), "work");
+        assert_eq!(e("switch_scope", json!({"scope": "new"})), "work");
+    }
+
+    #[tokio::test]
+    async fn tool_call_rows_use_the_calls_scope_argument() {
+        let rig = values_rig(LogToolCallValues::Full);
+        rig.ok(
+            "remember",
+            json!({"content": "alpha one", "scope": "private"}),
+        )
+        .await;
+        rig.ok("remember", json!({"content": "beta two"})).await;
+        let rows = rig.episodic.list_all().await.unwrap();
+        let scope_of = |needle: &str| {
+            rows.iter()
+                .find(|e| e.kind == "tool_call" && e.payload.contains(needle))
+                .map(|e| e.scope.clone())
+                .unwrap()
+        };
+        assert_eq!(scope_of("alpha one"), "private");
+        assert_eq!(scope_of("beta two"), "work");
+
+        let resp = rig
+            .call(
+                "remember",
+                json!({"content": "gamma", "scope": "x", "pinned": true}),
+            )
+            .await;
+        assert!(resp.error.is_some());
+        let rows = rig.episodic.list_all().await.unwrap();
+        let failed = rows
+            .iter()
+            .find(|e| e.kind == "tool_call_failed")
+            .expect("a failed row");
+        assert_eq!(failed.scope, "x");
+    }
+
+    #[tokio::test]
+    async fn switch_scope_row_is_filed_under_the_scope_it_left() {
+        let rig = values_rig(LogToolCallValues::Full);
+        rig.ok("switch_scope", json!({"scope": "elsewhere"})).await;
+        assert_eq!(rig.scope_state.current(), "elsewhere");
+        let rows = rig.episodic.list_all().await.unwrap();
+        let row = rows
+            .iter()
+            .find(|e| e.kind == "tool_call" && e.payload.contains("switch_scope"))
+            .expect("a switch_scope row");
+        assert_eq!(row.scope, "work");
     }
 
     #[test]

@@ -159,11 +159,13 @@ impl AutoLogToolCalls {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum LogToolCallValues {
-    /// The argument values as passed (content included). The default,
-    /// for auditability (ADR-0009); `forget` redacts matching rows.
-    #[default]
+    /// The argument values as passed (content included). Opt-in: rows
+    /// that age into the cold tier can no longer be redacted by
+    /// `forget`, so `ids` is the default.
     Full,
     /// Tool name, ids, scope, and a short hash + length of the content.
+    /// The default (since 1.7).
+    #[default]
     Ids,
     /// Tool name only.
     Off,
@@ -882,11 +884,12 @@ derive_from_roots = {derive_from_roots}
 # Failed calls (`tool_call_failed`) are logged in "writes" and "all".
 auto_log_tool_calls = {auto_log_tool_calls}
 # How much of a call's arguments a `tool_call` event keeps.
-#   "full" - the values as passed, `content` included. Default. `forget`
-#            redacts the events that mirrored a forgotten memory.
 #   "ids"  - tool name, ids and scope; `content` is replaced by its
 #            length and an 8-hex-digit SHA-256 prefix. Queries, kinds and
-#            limits are dropped.
+#            limits are dropped. Default.
+#   "full" - the values as passed, `content` included (the pre-1.7
+#            behaviour). `forget` redacts the events that mirrored a
+#            forgotten memory while they are hot or warm.
 #   "off"  - the tool name only.
 log_tool_call_values = {log_tool_call_values}
 # Event kinds whose text is indexed for keyword search, so `recall` with
@@ -1310,7 +1313,7 @@ mod tests {
     #[test]
     fn starter_template_round_trips_the_1_6_sections() {
         let mut c = Config::default();
-        c.episodic.log_tool_call_values = LogToolCallValues::Ids;
+        c.episodic.log_tool_call_values = LogToolCallValues::Full;
         c.episodic.index_kinds = vec!["decision".into(), "it's".into()];
         c.episodic.touch_on_recall = false;
         c.working.record_tool_turns = RecordToolTurns::All;
@@ -1349,7 +1352,7 @@ mod tests {
             "pin_scopes = [\"global\"]",
             "semantic_half_life_days = 90.0",
             "semantic_recency_floor = 0.75",
-            "log_tool_call_values = \"full\"",
+            "log_tool_call_values = \"ids\"",
             "touch_on_recall = true",
             "index_kinds = [\"decision\"",
             "cold_exempt_kinds = [\"archived\"",
@@ -1491,7 +1494,7 @@ mod tests {
         assert_eq!(c.auto_context.semantic_recency_floor, 0.75);
         assert_eq!(c.auto_context.pin_scopes, vec!["global".to_owned()]);
         assert_eq!(c.working.record_tool_turns, RecordToolTurns::Writes);
-        assert_eq!(c.episodic.log_tool_call_values, LogToolCallValues::Full);
+        assert_eq!(c.episodic.log_tool_call_values, LogToolCallValues::Ids);
         assert!(c.episodic.touch_on_recall);
         assert!(c.episodic.index_kinds.iter().any(|k| k == "decision"));
         assert!(!c.episodic.index_kinds.iter().any(|k| k == "tool_call"));
@@ -1500,7 +1503,7 @@ mod tests {
         let parsed: Config = toml::from_str(
             "[auto_context]\npin_scopes = []\nevent_clip_chars = 200\n\
              [working]\nrecord_tool_turns = \"all\"\n\
-             [episodic]\nlog_tool_call_values = \"ids\"\n\
+             [episodic]\nlog_tool_call_values = \"full\"\n\
              [recall]\nstemming = \"en\"\n\
              [consolidation]\ncold_exempt_kinds = []\n",
         )
@@ -1509,7 +1512,10 @@ mod tests {
         assert_eq!(parsed.auto_context.event_clip_chars, 200);
         assert_eq!(parsed.auto_context.episodic_max_share, 0.35);
         assert_eq!(parsed.working.record_tool_turns, RecordToolTurns::All);
-        assert_eq!(parsed.episodic.log_tool_call_values, LogToolCallValues::Ids);
+        assert_eq!(
+            parsed.episodic.log_tool_call_values,
+            LogToolCallValues::Full
+        );
         assert_eq!(
             parsed.episodic.auto_log_tool_calls,
             AutoLogToolCalls::Writes

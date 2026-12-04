@@ -327,7 +327,10 @@ async fn warm_events_are_reachable_by_recall_recent_and_export() {
 /// content in `tool_call` rows.
 #[tokio::test]
 async fn forget_leaves_no_copy_of_the_text_on_the_timeline() {
-    let h = Harness::new();
+    // `full` stores the text in the rows; the default (`ids`) never does.
+    let mut config = mneme::config::Config::default();
+    config.episodic.log_tool_call_values = mneme::config::LogToolCallValues::Full;
+    let h = Harness::with_config(config);
     h.seed().await;
     let client = h.connect().await;
     let first = "Mira's locker combination is 31-07-44 at the Riverside gym";
