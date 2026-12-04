@@ -360,27 +360,21 @@ HAS_FAILED=$(echo "$RECENT_TEXT" | jq '[.[] | select(.kind == "tool_call_failed"
     && ok "tool_call_failed event present (from earlier no-such-memory + bad weight)" \
     || fail "no tool_call_failed event found"
 
-# Confirm tool_call payload enrichment (ADR-0009): a remember call's
-# payload should include the `content` field, NOT the full args.
+# Confirm tool_call payload shape (ADR-0009). Since 1.7 the default
+# `[episodic] log_tool_call_values = "ids"` keeps ids and a content
+# hash, never the content itself, and never the full args.
 # `payload` is stored as a JSON string in recall_recent's output;
 # `fromjson` parses it into an object before field access.
-REM_CONTENT=$(echo "$RECENT_TEXT" | jq -r '
+REM_ROW=$(echo "$RECENT_TEXT" | jq -c '
     [.[] | select(.kind == "tool_call")
          | .payload | fromjson
          | select(.tool == "remember")
-         | .content // empty
-    ] | .[0] // ""')
-REM_HAS_TAGS=$(echo "$RECENT_TEXT" | jq -r '
-    [.[] | select(.kind == "tool_call")
-         | .payload | fromjson
-         | select(.tool == "remember")
-         | has("tags")
-    ] | any')
-if [[ -n "$REM_CONTENT" ]]; then
-    [[ "$REM_CONTENT" == *"ruff"* || "$REM_CONTENT" == *"cargo"* ]] \
-        && ok "tool_call payload enriched: remember.content is captured" \
-        || fail "tool_call payload content unexpected: '$REM_CONTENT'"
-    [[ "$REM_HAS_TAGS" == "false" ]] \
+    ] | .[0] // empty')
+if [[ -n "$REM_ROW" ]]; then
+    jq -e 'has("content_sha256") and (has("content") | not)' <<<"$REM_ROW" >/dev/null \
+        && ok "tool_call payload keeps a content hash, not the content (ids mode)" \
+        || fail "tool_call payload shape unexpected: $REM_ROW"
+    jq -e 'has("tags") | not' <<<"$REM_ROW" >/dev/null \
         && ok "tool_call payload omits args.tags (privacy invariant)" \
         || fail "tool_call payload leaked args.tags"
 else
@@ -398,7 +392,7 @@ HAS_USER_MSG=$(echo "$RECENT_TEXT" | jq '[.[] | select(.kind == "user_message")]
     && ok "user_message event recorded; L1 mirror should also have pushed a turn" \
     || fail "no user_message event found"
 
-RESP=$(call_tool summarize_session '{"session_id":"manual-test-1"}')
+RESP=$(call_tool summarize_session '{}')
 SUMMARY=$(jq -r '.result.content[0].text // ""' <<<"$RESP")
 [[ -n "$SUMMARY" ]] \
     && ok "summarize_session returned a non-empty payload" \
@@ -430,7 +424,7 @@ echo "$SCOPES" | jq -e 'type == "array"' >/dev/null \
 # Seed one fresh memory so export has something to dump
 call_tool remember '{"content":"export-seed-text","type":"fact","scope":"manual-test"}' >/dev/null
 
-RESP=$(call_tool export '{"limit":50}')
+RESP=$(call_tool export '{"limit_per_layer":50}')
 EXPORT_JSON=$(jq -r '.result.content[0].text' <<<"$RESP")
 SEM_COUNT=$(echo "$EXPORT_JSON" | jq -r '.semantic | length // 0')
 [[ "$SEM_COUNT" -ge 1 ]] \
