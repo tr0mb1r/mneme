@@ -32,7 +32,7 @@ async fn second_instance_fails_with_lock_held_message() {
     let mut first_stdin = first.stdin.take().unwrap();
     let mut first_stdout = BufReader::new(first.stdout.take().unwrap());
     first_stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"lockfile\",\"version\":\"0\"}}}\n")
         .await
         .unwrap();
     first_stdin.flush().await.unwrap();
