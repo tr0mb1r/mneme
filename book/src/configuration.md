@@ -38,7 +38,7 @@ hnsw_snapshot_minutes   = 60
 
 [episodic]
 auto_log_tool_calls  = "writes"  # or "all" / "off"
-log_tool_call_values = "full"    # or "ids" / "off"
+log_tool_call_values = "ids"     # or "full" / "off"
 index_kinds          = ["decision", "milestone", "lesson", "summary", "resolution",
                         "problem", "pivot", "observation", "archived"]
 touch_on_recall      = true
@@ -68,6 +68,7 @@ hot_to_warm_days  = 28
 warm_to_cold_days = 180
 schedule          = "idle"
 cold_exempt_kinds = ["archived", "summary", "milestone", "lesson", "decision"]
+auto_kinds_ttl_days = 0          # 0 keeps auto-logged rows
 
 [budgets]
 default_recall_limit       = 10
@@ -482,10 +483,14 @@ would be copied to if `[guardrails] secrets` let one through.
 | | |
 |---|---|
 | **Type** | string |
-| **Default** | `"full"` |
+| **Default** | `"ids"` (was `"full"` before 1.7) |
 | **Valid** | `"full"`, `"ids"`, `"off"` |
 | **Affects** | how much of a call's arguments a `tool_call` event keeps |
 | **Since** | 1.6.0 |
+
+The default changed to `"ids"` in 1.7: a `"full"` row is a second copy of
+the text, and once it ages into the cold archive `forget` can no longer
+redact it. Set `"full"` to get the earlier behaviour back.
 
 `auto_log_tool_calls` decides *which* calls are mirrored; this decides
 *what* a mirrored event holds.
@@ -507,8 +512,8 @@ would be copied to if `[guardrails] secrets` let one through.
 {"tool": "remember", "scope": "work", "memory_id": "01M7…", "content_sha256": "9f2c41aa", "content_len": 58}
 ```
 
-Pick `"ids"` when the timeline should show activity but must never be a
-second copy of the memories. `forget` works the same in every mode: in
+Pick `"ids"` (the default) when the timeline should show activity but must
+never be a second copy of the memories. `forget` works the same in every mode: in
 `"ids"` the rows are found by id and lose the hash and length too; in
 `"off"` they hold nothing to redact. The setting applies to events
 written from then on; it does not rewrite existing rows.
@@ -628,6 +633,25 @@ them (cold bundles are never rewritten). The cost is that redb keeps
 growing with them; these are the low-volume kinds. `[]` restores the
 pre-1.6 behaviour, where every kind is archived at `warm_to_cold_days`.
 Events already in the cold archive are not brought back.
+
+### `auto_kinds_ttl_days`
+
+| | |
+|---|---|
+| **Type** | unsigned integer (days) |
+| **Default** | `0` (keep) |
+| **Affects** | how long the server's own event rows live |
+| **Since** | 1.7.0 |
+
+When above `0`, each consolidation pass deletes `tool_call`,
+`tool_call_failed`, `session_start` and `session_end` events older than
+this many days from the hot and warm tiers. Other kinds are never touched.
+These rows are about 70% of a busy timeline and, unlike decisions or
+lessons, are not worth keeping for months; deleting them before they age
+into the cold archive also means `forget` never has to reach them there.
+`30` is a reasonable value for an agent that writes all day. `stats`
+reports `last_expired_auto_events`, the count removed by the latest pass.
+Off by default so an upgrade deletes nothing.
 
 ### `schedule`
 

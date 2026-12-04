@@ -92,13 +92,13 @@ You have persistent memory through the `mneme` MCP server. At the start of
 every conversation, read `mneme://procedural` (pinned rules: follow them) and
 `mneme://context` (recent activity) with `mcp_mneme_read_resource`. When the
 user refers to something from an earlier session, call `mcp_mneme_recall`
-before answering. Load the `mneme` skill for when to remember, pin, and record
-events.";
+before answering. Pass `scope` on every write. Load the `mneme` skill for when
+to remember, pin, and record events.";
 
 const SKILL_MD: &str = r#"---
 name: mneme
 description: Persistent long-term memory across sessions via the mneme MCP server. Use at the start of every conversation, whenever the user refers to earlier work, and whenever a decision, preference, or rule is worth keeping.
-version: 1.2.0
+version: 1.3.0
 metadata:
   hermes:
     tags: [memory, mcp]
@@ -154,7 +154,9 @@ tools appear as `mcp_mneme_<tool>`; its resources are read with
    reasons, preferences the user states, project conventions, conclusions
    from investigation. One fact per memory, under ~500 characters.
    If the reply says `already stored as <id>` (`deduplicated`), the fact
-   already existed and nothing was written.
+   already existed and nothing was written. If your client shows
+   `structuredContent`, it carries `id` and `scope` for every write: read
+   them there instead of parsing the text.
    **When a fact changes** (a new balance, a reversed decision), pass the old
    memory's id in `supersedes`: the old one stays readable by id but stops
    showing up in recall. If a reply says the new memory is close to an
@@ -165,8 +167,11 @@ tools appear as `mcp_mneme_<tool>`; its resources are read with
    `mcp_mneme_update` with `status: "archived"`. It leaves recall and
    context but stays readable; don't `forget` it and log an event instead.
 4. **Pin** rules that must apply every session ("always answer in British
-   English") with `mcp_mneme_pin` instead of `remember`. To replace a rule,
-   `mcp_mneme_unpin` the old one and pin the new.
+   English") with `mcp_mneme_pin` instead of `remember`. To change a rule, edit it in place
+   with `mcp_mneme_update` (the pin's id, with `content`, `tags` and/or
+   `scope`): the id stays, so anything that cites it stays valid, and
+   `_meta.previous` in the reply holds the old values. Only retire a rule
+   with `mcp_mneme_unpin`.
 5. **Record events** worth a timeline with `mcp_mneme_record_event`
    (`kind`: `decision`, `milestone`, `problem`, ...). `payload` is required and
    all text goes under it: `payload: {"content": "<what happened>"}`. Top-level
@@ -179,7 +184,11 @@ tools appear as `mcp_mneme_<tool>`; its resources are read with
 7. **Scopes.** New memories land in the session's current scope (`global` by
    default). `mcp_mneme_switch_scope` lasts only for this connection and resets
    when Hermes reconnects. If you work across several topics or projects, pass
-   `scope` explicitly on every write and every filtered read.
+   `scope` explicitly on every write and every filtered read. To check the
+   scope in force, read `current_scope` from `structuredContent` if your
+   client shows it; otherwise call `mcp_mneme_stats`, which reports
+   `working.current_scope`. If it is not the scope you expected, the
+   connection was reset, so switch again or keep passing `scope`.
 
 ## Pitfalls
 
@@ -1136,7 +1145,7 @@ mod tests {
     /// the tools: pin the version and the behaviours it teaches.
     #[test]
     fn skill_teaches_the_current_tool_behaviour() {
-        assert!(SKILL_MD.contains("\nversion: 1.2.0\n"));
+        assert!(SKILL_MD.contains("\nversion: 1.3.0\n"));
         for needle in [
             "What goes where",
             "`scope` explicitly on every write",
@@ -1149,11 +1158,16 @@ mod tests {
             "`layers: [\"semantic\", \"episodic\"]`",
             "`since` / `until` on\n     `mcp_mneme_recall`",
             "`status: \"archived\"`",
+            "edit it in place\n   with `mcp_mneme_update`",
+            "`structuredContent`",
+            "`current_scope`",
         ] {
             assert!(SKILL_MD.contains(needle), "skill lost `{needle}`");
         }
         // Not implemented: pins have no `supersedes`.
         assert!(!SKILL_MD.contains("pin` with `supersedes"));
+        // Pins are edited in place, not unpinned and re-pinned.
+        assert!(!SKILL_MD.contains("To replace a rule"));
     }
 
     #[test]

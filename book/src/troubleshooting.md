@@ -253,6 +253,50 @@ drain (force immediate exit), send SIGKILL instead — but
 expect any in-flight `remember`/`update` calls to lose their
 write.
 
+## `session_start` rows outnumber `session_end` rows
+
+Each `mneme run` / `mneme serve` / `mneme daemon` process writes one
+`session_start` at boot and one `session_end` when it shuts down cleanly,
+so the two counts differ whenever a process was killed: `SIGKILL`, an
+out-of-memory kill, a power cut, or a container stopped before its
+shutdown finished. An HTTP client reconnecting does not add either row.
+
+Since 1.7, mneme writes a small marker (`episodic_meta:open_session`,
+holding the session id, scope and start time) at session start and deletes
+it on clean shutdown. If the marker is still there at the next boot, the
+previous process did not shut down cleanly, and mneme writes a
+`session_end` with `clean_shutdown: false`, `reason: "unclean_exit"`,
+`detected_at` and `detected_by: "boot"`, in the scope the session was in.
+Only 1.7+ processes leave a marker: the first boot after upgrading repairs
+nothing, and sessions left open by 1.6 or earlier stay open. To avoid the unclean exits in Docker, give the service
+time to drain (the daemon waits up to 30 seconds, see above):
+
+```yaml
+services:
+  mneme:
+    stop_grace_period: 30s
+```
+
+## Writes land in the wrong scope after a reconnect
+
+`switch_scope` is held per MCP session: it resets to the configured
+default when the client reconnects, the idle session expires (24 hours
+over HTTP) or mneme restarts, and a client that reconnects transparently
+(Hermes does) never sees it. Every successful write returns
+`structuredContent.current_scope`, this session's scope after the call;
+if it is not the one you set, the connection was reset. Pass `scope` on
+every write, or set a fixed default with `[scopes] default` or
+`MNEME_SCOPE`. See [Scopes](./mcp-surface.md#scopes).
+
+## A scope shows up in `list_scopes` that I never wrote to
+
+Before 1.7 the server's own `tool_call` rows were filed under the session
+scope and counted, so a bare `switch_scope("x")` created `x`. Rows are now
+filed under the call's scope and `list_scopes` ignores `tool_call`,
+`tool_call_failed`, `session_start` and `session_end`, so a scope listed
+holds memories, pins or events an agent recorded. Old rows still sit in
+the scope they were filed under, but no longer make it appear.
+
 ## Auth handshake errors
 
 Every connection to a v1.1 daemon must present

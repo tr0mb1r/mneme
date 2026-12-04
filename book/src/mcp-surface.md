@@ -18,9 +18,9 @@ serves.
 | Tool | Layer | Use when |
 |------|-------|----------|
 | `remember` | L4 semantic | The user shares a fact, decision, or preference that should persist across sessions. Classify it with `kind` (`fact`, the default, `decision`, `preference` or `conversation`); see [§Argument names](#argument-names). **Size guidance:** target under 500 chars; 500–2k accepted with a `length_advisory`, 2k–10k with a `length_warning`, over 10k rejected with a structured error. See [§Size guardrails](#size-guardrails) below. **Replacing a fact:** pass `supersedes` (an id or array of ids) and the old memories drop out of `recall` and auto-context while staying readable by id. When the nearest current memory has similarity ≥ 0.80 the reply names it, both in the text and in `_meta` (`related_memory`, or `duplicate_advisory` at ≥ 0.95). See [§Superseding and similarity advisories](#superseding-and-similarity-advisories). **Retries are safe:** content identical to a current memory in the same scope (ignoring leading/trailing and repeated whitespace) writes nothing and replies `already stored as <id>` with `_meta.deduplicated: true` — see [§Retries and exact duplicates](#retries-and-exact-duplicates). Content with a credential in a well-known format is rejected — see [§Write guardrails](#write-guardrails). **Relating facts:** `relations: [{type, id \| ref, reason}]` says this memory `refines`, `contradicts` or `supersedes` another, or what it is `evidence_for`; `provenance` and `source` say how it is known. See [§Relations](#relations) and [§Provenance](#provenance). |
-| `update` | L4 semantic | The user revises an existing memory: any subset of `content`, `kind`, `tags`, `scope`, `status`. `status: "archived"` keeps a memory that is no longer current out of `recall` and auto-context without deleting it (`"active"` restores it) — see [§Edit time and archiving](#edit-time-and-archiving). Re-embeds automatically when `content` changes. Also takes `supersedes`, to retire older memories after the fact (e.g. after `remember` reported a close match). New `content` goes through the same [secret guard](#write-guardrails) as `remember`. Takes `relations`, `provenance` and `source` like `remember`; relations are added, never removed, by an update. |
+| `update` | L4 semantic | The user revises an existing memory: any subset of `content`, `kind`, `tags`, `scope`, `status`. `status: "archived"` keeps a memory that is no longer current out of `recall` and auto-context without deleting it (`"active"` restores it) — see [§Edit time and archiving](#edit-time-and-archiving). Re-embeds automatically when `content` changes. Also takes `supersedes`, to retire older memories after the fact (e.g. after `remember` reported a close match). New `content` goes through the same [secret guard](#write-guardrails) as `remember`. Takes `relations`, `provenance` and `source` like `remember`; relations are added, never removed, by an update. **Pinned rules:** given the id of a pin, `update` edits it in place: `content`, `tags` and/or `scope`; the id and `created_at` are kept, and the reply's `_meta.previous` holds the old `content`, `tags` and `scope`. Any other field is rejected for a pin. See [§Editing a pin](#editing-a-pin). |
 | `forget` | L4 semantic, L0 procedural, L3 episodic (hot+warm) | The user explicitly asks to remove a memory. `id=…` resolves the ULID across all three layers, first hit wins; cold-archive entries stay out of reach by design. The `tool_call` events that mirrored the memory's text are redacted in the same call — see [§Forgetting and the timeline](#forgetting-and-the-timeline). `id` is the only argument: there is no bulk delete by `query` or `scope` (find the ids with `recall` / `recall_recent` and forget them one at a time). Confirm before calling. |
-| `pin` | L0 procedural | A *rule* should surface on every recall context (e.g. "always use `uv`, not `pip`"). Passes the [secret guard](#write-guardrails). To replace a rule, `unpin` the old one and `pin` the new. |
+| `pin` | L0 procedural | A *rule* should surface on every recall context (e.g. "always use `uv`, not `pip`"). Passes the [secret guard](#write-guardrails). To change a rule, `update` its id (the id is kept); `unpin` retires it. A blank or whitespace-only `scope` counts as omitted. |
 | `unpin` | L0 procedural | A previously-pinned rule no longer applies. |
 | `record_event` | L3 episodic (+ L1 mirror for message kinds) | Capture a structured event with a free-form `kind`. Use `user_message`/`assistant_message` for conversation turns; `decision`/`milestone`/`pivot`/etc. for curated semantic events; `summary` after `summarize_session` to land a digest. **`payload` is required** and must carry content, e.g. `{"content": "<what happened>"}`; there is no top-level `text` or `content` argument, a bare boolean or number payload counts as empty, and (as for every tool) undeclared arguments are rejected with `INVALID_PARAMS` naming the keys rather than ignored. See [§Event kinds](#event-kinds) below. `promote: {type, tags}` also stores the event's text as a memory with an `evidence_for` link back to the event — see [§Promoting an event](#promoting-an-event). |
 
@@ -43,7 +43,7 @@ serves.
 | Tool | Use when |
 |------|----------|
 | `stats` | Per-layer counts, server `version`, schema version, scheduler health, and consolidation status (tier thresholds, age of the oldest hot event, days to the next promotion — see [§Consolidation status](#consolidation-status)). Mirrors `mneme://stats`. |
-| `list_scopes` | Show every distinct scope across all layers. |
+| `list_scopes` | Show every distinct scope that holds memories, pins or agent-recorded events. Auto-logged rows (`tool_call`, `tool_call_failed`, `session_start`, `session_end`) do not count, so a `switch_scope` on its own never adds a scope. |
 | `export` | Read-only JSON dump of every memory. Useful for `jq` or grepping. The `episodic` array covers the hot and warm tiers, newest first, each row with `tier`; `include_warm: false` gives hot only. Each layer is capped at `limit_per_layer` (default 200, max 5000). Cold-archive events are included only with `include_cold: true`. |
 
 ### L1 is session-local
@@ -88,8 +88,9 @@ Lifecycle:
 ### Forgetting and the timeline
 
 `remember`, `pin` and `update` each mirror their `content` into an L3
-`tool_call` event (unless `[episodic] auto_log_tool_calls = "off"`). Up
-to 1.5.1 `forget` deleted the memory and left those events alone, so the
+`tool_call` event (unless `[episodic] auto_log_tool_calls = "off"`; since
+1.7 the default `log_tool_call_values = "ids"` records only a hash and the
+length, see below). Up to 1.5.1 `forget` deleted the memory and left those events alone, so the
 text stayed readable through `recall_recent`, `export` and auto-context.
 
 `forget(id)` now also rewrites every hot- and warm-tier `tool_call`
@@ -128,7 +129,9 @@ Limits, so you know what is and is not covered:
   `forget` with its id again: the reply is `no such memory …`, and any
   rows carrying that id (its `update` events) are still redacted. The
   redaction runs on every `forget`, which also makes it safe to retry.
-- **`log_tool_call_values`.** With `[episodic] log_tool_call_values =
+- **`log_tool_call_values`.** From 1.7 the default is `"ids"`; set
+  `"full"` for the earlier behaviour (rows hold the text and are redacted
+  by `forget`). With `[episodic] log_tool_call_values =
   "ids"` the events never held the text, only its length and a short
   hash; `forget` finds them by id and removes those too. With `"off"`
   they hold the tool name only and there is nothing to redact.
@@ -179,10 +182,10 @@ Server-emitted kinds (the agent never writes these — they appear in
 
 | Kind | Trigger | Payload |
 |---|---|---|
-| `tool_call` | Successful `tools/call` dispatch, subject to `[episodic] auto_log_tool_calls` (default `writes`: read-only tools are not mirrored) | Per-tool value-bearing arg(s) only — no full args object (privacy). For `remember`, `pin` and `update` that includes `content`, plus `memory_id`: the id of the memory the write stored or changed. After `forget` of that memory the row is reduced to `{tool, memory_id, redacted: "forgotten", at}` — see [§Forgetting and the timeline](#forgetting-and-the-timeline). |
+| `tool_call` | Successful `tools/call` dispatch, subject to `[episodic] auto_log_tool_calls` (default `writes`: read-only tools are not mirrored) | Per-tool value-bearing arg(s) only — no full args object (privacy). With the default `[episodic] log_tool_call_values = "ids"`, `remember`, `pin` and `update` rows carry the id (`memory_id`, or `id` for `update`), the content's length and a short hash, not the text; `"full"` also copies `content`. The row is filed under the call's own `scope` argument when it has a non-blank one, otherwise under the session scope in force when the call arrived (`switch_scope` always under the scope it left). After `forget` of that memory the row is reduced to `{tool, memory_id, redacted: "forgotten", at}` — see [§Forgetting and the timeline](#forgetting-and-the-timeline). |
 | `tool_call_failed` | Errored `tools/call` dispatch (not logged under `auto_log_tool_calls = "off"`) | `{tool, error_kind, message}` (message truncated to 500 chars). A secret-guard rejection records only `secret_detected`. |
 | `session_start` | `mneme run` boot | `{session_id, started_at, embedder, embed_dim, version, protocol}` |
-| `session_end` | Graceful shutdown | `{session_id, ended_at, clean_shutdown, turns_total, checkpoints_total}` |
+| `session_end` | Graceful shutdown, or the next boot after an unclean exit | `{session_id, ended_at, clean_shutdown, turns_total, checkpoints_total}`. A 1.7+ process keeps an `episodic_meta:open_session` marker (`{session_id, scope, started_at}`) from session start until clean shutdown. If it is present at boot, mneme writes `{session_id, clean_shutdown: false, reason: "unclean_exit", detected_at, detected_by: "boot"}` in the scope the session was in; this row has no `ended_at`, `turns_total` or `checkpoints_total`. The first boot after upgrading to 1.7 repairs nothing: sessions 1.6 or earlier left open stay open. |
 
 Free-form `kind` means agents can invent new kinds without a schema
 migration. `recall_recent` accepts any `kind` filter. Cross-references
@@ -196,7 +199,7 @@ between events travel inside the JSON payload (e.g. `"references":
 | `mneme://stats` | JSON: server `version`, per-layer counts, schema version, HNSW applied LSN, scheduler observability counters (consolidation + working blocks; consolidation includes the tier thresholds and hot-tier ages), and `memories.large_memory_count` (per-tier size distribution + IDs of over-limit entries — see [§Size guardrails](#size-guardrails)). | Diagnostics; first thing to read on any "mneme misbehaving" report. |
 | `mneme://procedural` | JSON: every pinned item. | On session start — these are the binding rules. |
 | `mneme://recent` | JSON: most recent episodic events, newest-first. | "What was the last thing on this branch?" |
-| `mneme://context` | Pre-assembled prompt context: pinned rules + working-session turns + recent events, packed against a token budget. Append `?q=<text>` to fold in semantically-similar long-term memories and rank events against the query, and `?scope=<name>` (or `?scope=a,b`) to restrict to those scopes. Auto-logged event kinds are left out unless asked for — see [§Auto-context parameters](#auto-context-parameters). | On session start — single-call replacement for reading procedural + recent + recall separately. |
+| `mneme://context` | Pre-assembled prompt context: pinned rules + working-session turns + recent events, packed against a token budget. Append `?q=<text>` to fold in semantically-similar long-term memories and rank events against the query, and `?scope=<name>` (or `?scope=a,b`) to restrict to those scopes; `?max_tokens=N` / `?max_chars=N` lower the budget for one read. Auto-logged event kinds are left out unless asked for — see [§Auto-context parameters](#auto-context-parameters). | On session start — single-call replacement for reading procedural + recent + recall separately. |
 | `mneme://session/{id}` | JSON: a session's full state (turns + checkpoint metadata). The active session is served from in-memory state; past sessions load from disk. | Reviewing a prior session's turn log. |
 
 ## Resource templates (2)
@@ -206,7 +209,7 @@ A client that only reads `resources/list` will not see them.
 
 | URI template | What it returns |
 |---|---|
-| `mneme://context{?q,scope,limit,kinds,exclude_kinds}` | Auto-context, optionally seeded with a semantic query, restricted to a scope, and filtered by event kind. |
+| `mneme://context{?q,scope,limit,kinds,exclude_kinds,max_tokens,max_chars}` | Auto-context, optionally seeded with a semantic query, restricted to a scope, filtered by event kind, and held to a smaller budget. |
 | `mneme://session/{id}` | A single session's full state. Substitute a session ULID. |
 
 ## Auto-context parameters
@@ -221,6 +224,8 @@ A client that only reads `resources/list` will not see them.
 | `limit` | How many semantic candidates to over-fetch before the token-budget pass trims. Clamped server-side. |
 | `kinds` | Comma-separated event kinds. The `episodic` section then holds only these. Naming a hidden kind opts back in to it. |
 | `exclude_kinds` | Comma-separated event kinds to hide from `episodic`, in addition to the default exclusions. |
+| `max_tokens` | Token budget for this read (a positive integer). It can only **lower** `auto_context_token_budget`, never raise it. Junk, `0` and negative values are ignored. |
+| `max_chars` | The same budget in characters, taken as `max(1, N / 4)` tokens. With both given, the smaller wins. |
 
 ```
 mneme://context                             → L0 + L1 + L3
@@ -229,7 +234,15 @@ mneme://context?q=deploy&scope=work          → all four layers; work scope, pl
 mneme://context?q=deploy&scope=work,infra    → two scopes, plus global pins
 mneme://context?kinds=decision,summary       → only those event kinds in L3
 mneme://context?kinds=tool_call              → the auto-logged rows, opted back in
+mneme://context?q=deploy&max_chars=6000      → a 1,500-token budget for this read
 ```
+
+**A lowered budget.** `max_tokens` / `max_chars` set the budget the layers
+share, so the memory floor, the event cap and the 5% working-turn cap all
+apply to the lowered figure and the server trims by layer instead of the
+client cutting the tail. The estimate counts the full content of memories
+and events, not only what the client shows. The reply's `max_tokens` is the
+budget in force; `request.max_tokens` is what was asked for, or `null`.
 
 **Auto-logged kinds are hidden by default.** The `episodic` section omits
 `tool_call`, `tool_call_failed`, `session_start` and `session_end`: the
@@ -435,6 +448,46 @@ come back short. `time_field` chooses `created_at` (default) or
 
 `scope` accepts a comma-separated list (`"projectx,global"`); a row
 passes if it is in any of them.
+
+## Write results
+
+Every successful call to a non-read-only tool returns `structuredContent`
+(`text`, `current_scope` and its `_meta` keys) next to the text block, so a
+script reads fields instead of parsing prose. `text` is identical to
+`content[0].text`, `current_scope` is this session's scope after the call,
+and the `_meta` keys are the advisories the reply carries (`deduplicated`,
+`related_memory`, ...). These four add their own fields:
+
+| Tool | Tool fields |
+|---|---|
+| `remember` | `id`, `deduplicated`, `scope`, `kind` (`kind` is absent when `deduplicated` is true) |
+| `pin` | `id`, `scope` |
+| `record_event` | `id`, `scope`, `kind` |
+| `switch_scope` | `previous_scope`, `scope` |
+
+```json
+{"id": "01M7…", "deduplicated": false, "scope": "work", "kind": "fact",
+ "text": "stored memory 01M7…", "current_scope": "global"}
+```
+
+`current_scope` makes a silent reset visible: the scope is per session and
+returns to its start value when the client reconnects, so a write that
+names no scope lands in `current_scope`. Compare it with the scope you
+expect, or pass `scope` on every write. No `outputSchema` is declared; the
+text block is unchanged. `remember`, `pin` and `record_event` treat a
+blank or whitespace-only `scope` as omitted.
+
+## Editing a pin
+
+`update` with the id of a pinned rule edits it where it is. Pass `content`,
+`tags` and/or `scope`; the id, `created_at` and position are kept, so
+anything that cites the id stays valid. `content` goes through the size
+tiers and the [secret guard](#write-guardrails) like any write, and a blank
+`scope` is rejected. The reply is `updated pin <id>` with
+`_meta.previous = {content, tags, scope}` (the values before the edit),
+alongside the size advisory when one applies. `kind`, `type`, `status`,
+`supersedes`, `relations`, `provenance` and `source` do not apply to a pin
+and are rejected. The old values are not copied into the timeline.
 
 ## Tool annotations
 
@@ -991,7 +1044,9 @@ and `mneme://context` without one look across all scopes.
   it resets on reconnect. `MNEME_SCOPE` is read by the process that serves
   (`mneme run`, `mneme serve`, `mneme daemon`), not by `mneme client`.
 - Agents that span topics should pass `scope` explicitly on every write and
-  filtered read.
+  filtered read. Each write's `structuredContent.current_scope` shows the
+  session's scope after the call, so a reset is visible (see
+  [§Write results](#write-results)).
 - **Scopes are not a security boundary.** Any client holding the
   token can read every scope, and there is one token per instance. For
   confidential data, run a second instance with its own data directory and
