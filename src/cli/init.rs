@@ -27,7 +27,8 @@ pub fn execute(
         None => {
             if opts != InstallOptions::default() {
                 return Err(MnemeError::Config(
-                    "--url / --token-env / --hermes-home require an <agent> argument, \
+                    "--url / --token-env / --hermes-home / --no-hook / --scope-map / --keep-command \
+                     require an <agent> argument, \
                      e.g. `mneme init hermes --url http://mneme:7878/mcp`"
                         .into(),
                 ));
