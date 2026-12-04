@@ -82,6 +82,12 @@ pub struct ConsolidationConfig {
     /// the pre-1.6 behaviour (every kind ages into cold).
     #[serde(default = "default_cold_exempt_kinds")]
     pub cold_exempt_kinds: Vec<String>,
+    /// Age in days after which the server's own bookkeeping rows
+    /// (`tool_call`, `tool_call_failed`, `session_start`, `session_end`)
+    /// are deleted from the hot and warm tiers on each consolidation
+    /// run. `0` keeps them for ever. Other kinds are never touched.
+    #[serde(default)]
+    pub auto_kinds_ttl_days: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -632,6 +638,7 @@ impl Default for ConsolidationConfig {
             warm_to_cold_days: default_warm_to_cold_days(),
             schedule: default_consolidation_schedule(),
             cold_exempt_kinds: default_cold_exempt_kinds(),
+            auto_kinds_ttl_days: 0,
         }
     }
 }
@@ -965,6 +972,10 @@ schedule = {schedule}
 # archive, so they remain searchable and reachable by `forget`.
 # [] = every kind ages into cold.
 cold_exempt_kinds = {cold_exempt_kinds}
+# 0 keeps tool_call/tool_call_failed/session_start/session_end rows for
+# ever; e.g. 30 drops them after 30 days, before they can age into the
+# cold archive that `forget` cannot redact.
+auto_kinds_ttl_days = {auto_kinds_ttl_days}
 
 [checkpoints]
 # L1 working-session flush cadence: whichever trigger fires first.
@@ -1054,6 +1065,7 @@ max_files = {max_files}
             include_demoted = self.auto_context.include_demoted,
             demote_margin = toml_float(self.recall.demote_margin),
             cold_exempt_kinds = cold_exempt_kinds,
+            auto_kinds_ttl_days = self.consolidation.auto_kinds_ttl_days,
             hot_to_warm_days = self.consolidation.hot_to_warm_days,
             warm_to_cold_days = self.consolidation.warm_to_cold_days,
             schedule = schedule,
@@ -1356,6 +1368,7 @@ mod tests {
             "touch_on_recall = true",
             "index_kinds = [\"decision\"",
             "cold_exempt_kinds = [\"archived\"",
+            "auto_kinds_ttl_days = 0",
             "include_demoted = false",
             "[recall]",
             "demote_margin = 0.1",
@@ -1505,7 +1518,7 @@ mod tests {
              [working]\nrecord_tool_turns = \"all\"\n\
              [episodic]\nlog_tool_call_values = \"full\"\n\
              [recall]\nstemming = \"en\"\n\
-             [consolidation]\ncold_exempt_kinds = []\n",
+             [consolidation]\ncold_exempt_kinds = []\nauto_kinds_ttl_days = 30\n",
         )
         .expect("parse");
         assert!(parsed.auto_context.pin_scopes.is_empty());
@@ -1522,6 +1535,8 @@ mod tests {
         );
         assert_eq!(parsed.recall.stemming, Stemming::En);
         assert!(parsed.consolidation.cold_exempt_kinds.is_empty());
+        assert_eq!(parsed.consolidation.auto_kinds_ttl_days, 30);
+        assert_eq!(Config::default().consolidation.auto_kinds_ttl_days, 0);
         assert!(RecordToolTurns::Writes.records(false));
         assert!(!RecordToolTurns::Writes.records(true));
     }

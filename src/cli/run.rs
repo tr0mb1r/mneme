@@ -29,7 +29,7 @@ use crate::memory::checkpoint_scheduler::{
 };
 use crate::memory::consolidation::ConsolidationParams;
 use crate::memory::consolidation_scheduler::{ConsolidationScheduler, SchedulerConfig};
-use crate::memory::episodic::EpisodicStore;
+use crate::memory::episodic::{EpisodicStore, RecentFilters, WarmRead};
 use crate::memory::procedural::ProceduralStore;
 use crate::memory::semantic::{SemanticStore, SnapshotConfig};
 use crate::memory::working::ActiveSession;
@@ -648,6 +648,15 @@ async fn async_main(
     // Best-effort: a failed emit logs a warning and proceeds (the
     // server still serves; missing one boundary event is degraded
     // mode, not a fatal condition).
+    // Repair the bracket the previous process never closed (kill -9,
+    // crash, power loss) before opening this one. Best effort.
+    match close_unclosed_session(&episodic, "boot").await {
+        Ok(Some(prev)) => {
+            tracing::info!(session_id = %prev, "closed previous session left open by an unclean exit");
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "failed to close the previous session"),
+    }
     let session_id = active_session.id().to_string();
     let started_at = active_session.started_at().to_rfc3339();
     let session_start_payload = serde_json::json!({
@@ -1402,6 +1411,60 @@ async fn shutdown_signal() {
     }
 }
 
+/// Write the `session_end` the previous process never wrote.
+///
+/// Finds the newest `session_start` (by `created_at`); if no
+/// `session_end` carries its `session_id`, records an unclean
+/// `session_end` in the start row's scope and returns the repaired
+/// session id. Only the newest start is repaired. `None` when there is
+/// nothing to do.
+pub(crate) async fn close_unclosed_session(
+    episodic: &EpisodicStore,
+    detected_by: &str,
+) -> Result<Option<String>> {
+    let filters = RecentFilters {
+        kinds: vec!["session_start".to_owned(), "session_end".to_owned()],
+        warm: WarmRead::Always,
+        ..Default::default()
+    };
+    let rows = episodic.recall_recent(&filters, 100_000).await?;
+    let session_id_of = |payload: &str| -> Option<String> {
+        serde_json::from_str::<serde_json::Value>(payload)
+            .ok()?
+            .get("session_id")?
+            .as_str()
+            .map(str::to_owned)
+    };
+    let Some(start) = rows
+        .iter()
+        .filter(|e| e.kind == "session_start")
+        .max_by_key(|e| e.created_at)
+    else {
+        return Ok(None);
+    };
+    let Some(sid) = session_id_of(&start.payload) else {
+        return Ok(None);
+    };
+    let closed = rows
+        .iter()
+        .filter(|e| e.kind == "session_end")
+        .any(|e| session_id_of(&e.payload).as_deref() == Some(sid.as_str()));
+    if closed {
+        return Ok(None);
+    }
+    let payload = serde_json::json!({
+        "session_id": sid,
+        "clean_shutdown": false,
+        "reason": "unclean_exit",
+        "detected_at": chrono::Utc::now().to_rfc3339(),
+        "detected_by": detected_by,
+    });
+    episodic
+        .record_json("session_end", &start.scope, &payload)
+        .await?;
+    Ok(Some(sid))
+}
+
 #[cfg(test)]
 mod http_option_tests {
     use super::*;
@@ -1678,5 +1741,118 @@ mod tests {
                         idle clock didn't reset on reconnect");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_bracket_tests {
+    use super::*;
+    use crate::storage::memory_impl::MemoryStorage;
+
+    fn store() -> EpisodicStore {
+        EpisodicStore::new(MemoryStorage::new())
+    }
+
+    async fn ends(store: &EpisodicStore) -> Vec<crate::memory::episodic::EpisodicEvent> {
+        store
+            .recall_recent(
+                &RecentFilters {
+                    kind: Some("session_end".into()),
+                    warm: WarmRead::Always,
+                    ..Default::default()
+                },
+                100,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn open_start_is_closed_in_its_scope() {
+        let s = store();
+        s.record_json(
+            "session_start",
+            "proj",
+            &serde_json::json!({"session_id": "a"}),
+        )
+        .await
+        .unwrap();
+        let closed = close_unclosed_session(&s, "boot").await.unwrap();
+        assert_eq!(closed.as_deref(), Some("a"));
+        let e = ends(&s).await;
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].scope, "proj");
+        let v: serde_json::Value = serde_json::from_str(&e[0].payload).unwrap();
+        assert_eq!(v["session_id"], "a");
+        assert_eq!(v["clean_shutdown"], false);
+        assert_eq!(v["reason"], "unclean_exit");
+        assert_eq!(v["detected_by"], "boot");
+        assert!(v.get("ended_at").is_none());
+        assert!(v["detected_at"].is_string());
+    }
+
+    #[tokio::test]
+    async fn balanced_pair_is_a_no_op() {
+        let s = store();
+        s.record_json(
+            "session_start",
+            "p",
+            &serde_json::json!({"session_id": "a"}),
+        )
+        .await
+        .unwrap();
+        s.record_json("session_end", "p", &serde_json::json!({"session_id": "a"}))
+            .await
+            .unwrap();
+        assert_eq!(close_unclosed_session(&s, "boot").await.unwrap(), None);
+        assert_eq!(ends(&s).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn second_call_is_a_no_op() {
+        let s = store();
+        s.record_json(
+            "session_start",
+            "p",
+            &serde_json::json!({"session_id": "a"}),
+        )
+        .await
+        .unwrap();
+        assert!(close_unclosed_session(&s, "boot").await.unwrap().is_some());
+        assert_eq!(close_unclosed_session(&s, "boot").await.unwrap(), None);
+        assert_eq!(ends(&s).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_store_returns_none() {
+        assert_eq!(
+            close_unclosed_session(&store(), "boot").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_open_start_is_closed() {
+        let s = store();
+        s.record_json(
+            "session_start",
+            "p",
+            &serde_json::json!({"session_id": "old"}),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        s.record_json(
+            "session_start",
+            "q",
+            &serde_json::json!({"session_id": "new"}),
+        )
+        .await
+        .unwrap();
+        let closed = close_unclosed_session(&s, "boot").await.unwrap();
+        assert_eq!(closed.as_deref(), Some("new"));
+        let e = ends(&s).await;
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].scope, "q");
     }
 }
