@@ -483,11 +483,13 @@ text under `payload.content`.
 ## The HTTP transport
 
 `mneme serve` (and `mneme daemon` with `[http] enabled`) implement MCP
-Streamable HTTP, protocol revision `2025-06-18`:
+Streamable HTTP, protocol revisions `2024-11-05` through `2026-07-28`
+(served by `rmcp`). Clients that send `initialize` get a session;
+2026-07-28 clients send per-request metadata instead and get none:
 
 | Endpoint | Behaviour |
 |---|---|
-| `POST /mcp` | One JSON-RPC message per request. Requests return `200 application/json`; notifications return `202`. `initialize` returns an `Mcp-Session-Id` header that later requests must send. |
+| `POST /mcp` | One JSON-RPC message per request. Requests return `200 application/json`; notifications return `202`. `initialize` returns an `Mcp-Session-Id` header that later requests must send. A 2026-07-28 request carries its protocol version and capabilities in `_meta` (plus the `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers) and needs no session; `switch_scope` is refused there, so pass `scope` per call. |
 | `DELETE /mcp` | Ends the session named by `Mcp-Session-Id`. |
 | `GET /mcp` | `405`. mneme never pushes server-to-client messages. |
 | `GET /healthz` | `200 ok`, no auth. For container health checks. |

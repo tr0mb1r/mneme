@@ -19,10 +19,10 @@ elsewhere over Streamable HTTP.
 
 **Streamable HTTP has no server-to-client stream.** `mneme serve` (and
 the daemon with `[http] enabled`) answer every request with plain JSON
-and return `405` for `GET /mcp`, because mneme never sends
-notifications or requests to the client. Resumable streams
-(`Last-Event-ID`), JSON-RPC batching (removed in MCP 2025-06-18), and
-TLS are not implemented; put a reverse proxy in front for TLS. The
+and return `405` for `GET /mcp`, because mneme pushes nothing to the
+client between requests. Resumable streams (`Last-Event-ID`),
+JSON-RPC batching (removed in MCP 2025-06-18), and TLS are not
+implemented; put a reverse proxy in front for TLS. The
 legacy HTTP+SSE transport (MCP 2024-11-05) isn't offered.
 
 ## Agent installers

@@ -309,6 +309,12 @@ Derive each connection's default scope from the MCP client's declared
 workspace roots, so a host opened on `~/code/billing-api` writes into
 scope `billing-api` without the agent ever calling `switch_scope`.
 
+Roots arrive two ways: mneme asks a client that declares the `roots`
+capability with `roots/list` right after the handshake, and also reads
+roots a host volunteers in its `initialize` params. (MCP 2026-07-28
+deprecates roots, so clients on that revision send none; set
+`MNEME_SCOPE` or pass `scope` instead.)
+
 The name comes from the first root's `name`, or the last path segment of
 its `uri` if no name was given; it is lowercased with unsupported
 characters collapsed to `-` (`My Project` → `my-project`). If the client

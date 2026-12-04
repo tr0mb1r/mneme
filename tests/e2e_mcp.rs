@@ -264,7 +264,7 @@ async fn full_mcp_handshake_and_tool_calls() {
 }
 
 #[tokio::test]
-async fn malformed_json_returns_parse_error_then_continues() {
+async fn malformed_json_is_skipped_and_the_connection_continues() {
     let (mut child, _tmp) = spawn_isolated();
 
     let mut client = Client {
@@ -273,21 +273,26 @@ async fn malformed_json_returns_parse_error_then_continues() {
         line_buf: String::new(),
     };
 
-    // Send garbage, then a valid initialize.
+    // Send garbage, then a valid initialize. rmcp drops a line that is
+    // not JSON-RPC without answering it; what matters is that the
+    // connection survives and the next frame is served.
     client.stdin.write_all(b"{not json\n").await.unwrap();
     client.stdin.flush().await.unwrap();
-    let parse_err = client.recv().await;
-    assert_eq!(parse_err["error"]["code"], -32700);
 
     client
         .send(&json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-06-18" }
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "e2e", "version": "0.0.1" }
+            }
         }))
         .await;
     let init = client.recv().await;
+    assert_eq!(init["id"], 1);
     assert_eq!(init["result"]["serverInfo"]["name"], "mneme");
 
     drop(client.stdin);
@@ -295,7 +300,7 @@ async fn malformed_json_returns_parse_error_then_continues() {
 }
 
 #[tokio::test]
-async fn pre_initialize_request_returns_not_initialized() {
+async fn pre_initialize_request_is_refused_without_closing() {
     let (mut child, _tmp) = spawn_isolated();
 
     let mut client = Client {
@@ -311,8 +316,28 @@ async fn pre_initialize_request_returns_not_initialized() {
             "method": "tools/list"
         }))
         .await;
+    // Before `initialize` the server can't tell a forgetful legacy
+    // client from a stateless 2026-07-28 one, so it refuses the request
+    // for lacking 2026-07-28 request metadata (-32602) and keeps the
+    // connection open for a proper handshake.
     let resp = client.recv().await;
-    assert_eq!(resp["error"]["code"], -32002);
+    assert_eq!(resp["id"], 1);
+    assert_eq!(resp["error"]["code"], -32602);
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "e2e", "version": "0.0.1" }
+            }
+        }))
+        .await;
+    let init = client.recv().await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "mneme");
 
     drop(client.stdin);
     let _ = timeout(Duration::from_secs(5), child.wait()).await.unwrap();

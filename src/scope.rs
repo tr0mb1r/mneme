@@ -117,12 +117,11 @@ pub fn boot_default_scope(configured: &str) -> String {
 /// there are no roots or nothing survives sanitisation, in which case
 /// the caller keeps whatever default it already had.
 ///
-/// Roots reach us through the `initialize` params. The spec's canonical
-/// route is a server→client `roots/list` request, which mneme cannot
-/// issue (the transport is request-response in one direction only), but
-/// hosts that volunteer roots in the handshake get per-project scoping
-/// for free — and because `initialize` is per-connection, this works in
-/// daemon mode where [`SCOPE_ENV_VAR`] cannot.
+/// Roots reach us two ways: the `roots/list` answer of a client that
+/// declares the `roots` capability (asked by `crate::mcp::handler` right
+/// after the handshake), or roots a host volunteers in its `initialize`
+/// params. Either is per-connection, so this works in daemon mode where
+/// [`SCOPE_ENV_VAR`] cannot.
 pub fn scope_from_roots(roots: &serde_json::Value) -> Option<String> {
     let first = roots.as_array()?.first()?;
     if let Some(name) = first.get("name").and_then(|v| v.as_str())

@@ -166,7 +166,7 @@ pub fn tokens_match(presented: &[u8], expected: &[u8]) -> bool {
 /// newline-terminated line from `reader`; expects
 /// `MNEME-AUTH: <token>\n`; constant-time-compares the token
 /// against `expected`. On success returns the [`BufReader`] the
-/// caller should hand to `StdioTransport` (so subsequent MCP frames
+/// caller should hand to the MCP server (so subsequent MCP frames
 /// reuse the same internal buffer). On any failure writes a
 /// JSON-RPC error frame to `writer`, drops the connection, and
 /// returns the structured error.

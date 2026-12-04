@@ -393,7 +393,7 @@ async fn daemon_with_http_enabled_serves_both_transports() {
         .write_all(format!("MNEME-AUTH: {}\n", token.trim()).as_bytes())
         .await
         .unwrap();
-    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}});
     stream
         .write_all(format!("{init}\n").as_bytes())
         .await

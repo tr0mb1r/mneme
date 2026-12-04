@@ -24,7 +24,6 @@ use crate::embed::{self, Embedder};
 use crate::mcp::resources::ResourceRegistry;
 use crate::mcp::server::{McpSession, Server};
 use crate::mcp::tools::ToolRegistry;
-use crate::mcp::transport::stdio::StdioTransport;
 use crate::memory::checkpoint_scheduler::{
     CheckpointScheduler, CheckpointSchedulerConfig, WorkingSessionFactory,
 };
@@ -670,11 +669,10 @@ async fn async_main(
         tracing::warn!(error = %e, "failed to record session_start event");
     }
 
-    // Boxed trait objects so every transport variant produces the
-    // same concrete `StdioTransport<Box<...>, Box<...>>` type — one
-    // monomorphisation of `Server::new` regardless of mode. Per-
-    // syscall virtual call cost is negligible against JSON-RPC
-    // frame parsing + storage IO.
+    // Boxed trait objects so every stream transport hands
+    // `Server::run` the same concrete reader/writer types — one
+    // monomorphisation regardless of mode. Per-syscall virtual call
+    // cost is negligible against JSON-RPC parsing + storage IO.
     type AsyncReader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
     type AsyncWriter = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 
@@ -731,20 +729,19 @@ async fn async_main(
                      episodic: Arc<EpisodicStore>,
                      scope_state: Arc<ScopeState>| {
         async move {
-            let transport = StdioTransport::new(reader, writer);
-            let mut server = Server::new(transport, tool, resource, storage)
+            let server = Server::new(tool, resource, storage)
                 .with_session(active_session, checkpoint_scheduler, episodic, scope_state)
                 .with_scope_from_roots(derive_scope_from_roots)
                 .with_dispatch_policy(dispatch_policy);
             if with_signal {
                 tokio::select! {
-                    result = server.run() => result?,
+                    result = server.run(reader, writer) => result?,
                     _ = shutdown_signal() => {
                         tracing::info!("shutdown signal received");
                     }
                 }
             } else {
-                server.run().await?;
+                server.run(reader, writer).await?;
             }
             Ok::<(), anyhow::Error>(())
         }
@@ -780,20 +777,25 @@ async fn async_main(
     // SEC-001 rule as the daemon's accept loop: a fresh `ScopeState`
     // per session so one agent's `switch_scope` can't leak into
     // another's, with the backing stores shared via Arc.
-    let http_session_factory: crate::mcp::transport::http::SessionFactory = {
+    //
+    // `build_session` takes the working session to wire in: a fresh one
+    // per legacy session (owned, closed with it), or the process-wide
+    // boot session for the one `McpSession` that every stateless
+    // (2026-07-28) request shares.
+    type BuildSession =
+        dyn Fn(Arc<ActiveSession>, Arc<CheckpointScheduler>, bool) -> McpSession + Send + Sync;
+    let build_session: Arc<BuildSession> = {
         let semantic = Arc::clone(&semantic);
         let procedural = Arc::clone(&procedural);
         let episodic = Arc::clone(&episodic);
         let storage = Arc::clone(&storage);
         let cold = cold.clone();
         let consolidation = Arc::clone(&consolidation);
-        let open_working = Arc::clone(&open_working);
         let orchestrator = Arc::clone(&orchestrator);
         let sessions_dir = sessions_dir.clone();
         let default_scope = default_scope.clone();
-        Arc::new(move || {
+        Arc::new(move |session_c, sched_c, owned| {
             let scope_c = ScopeState::new(&default_scope);
-            let (session_c, sched_c, owned) = open_working();
             // The orchestrator is a bundle of Arcs; a clone pointed at
             // this session's turns makes `mneme://context` read them.
             let orchestrator_c = Arc::new(
@@ -841,6 +843,21 @@ async fn async_main(
                 .with_dispatch_policy(dispatch_policy)
                 .with_owned_working_session(owned)
         })
+    };
+    let http_sessions = crate::mcp::transport::http::Sessions {
+        per_session: {
+            let build_session = Arc::clone(&build_session);
+            let open_working = Arc::clone(&open_working);
+            Arc::new(move || {
+                let (session_c, sched_c, owned) = open_working();
+                build_session(session_c, sched_c, owned)
+            })
+        },
+        stateless: Arc::new(build_session(
+            Arc::clone(&active_session),
+            Arc::clone(&checkpoint_scheduler),
+            false,
+        )),
     };
 
     match mode {
@@ -946,7 +963,7 @@ async fn async_main(
                     Some(tokio::spawn(crate::mcp::transport::http::serve_on(
                         listener,
                         opts,
-                        http_session_factory,
+                        http_sessions,
                         async move {
                             let _ = rx.changed().await;
                         },
@@ -1100,8 +1117,8 @@ async fn async_main(
                                     // before any MCP frame is read.
                                     // `handshake` returns the
                                     // BufReader subsequent reads
-                                    // share — we hand it to
-                                    // StdioTransport so the same
+                                    // share — we hand it to the
+                                    // MCP server so the same
                                     // internal buffer carries
                                     // through.
                                     let buffered_read = match crate::daemon::auth::handshake(
@@ -1121,10 +1138,7 @@ async fn async_main(
                                             return;
                                         }
                                     };
-                                    let transport =
-                                        StdioTransport::new(buffered_read, write);
-                                    let mut server = Server::new(
-                                        transport,
+                                    let server = Server::new(
                                         tool,
                                         resource,
                                         storage_c,
@@ -1139,9 +1153,9 @@ async fn async_main(
                                     .with_dispatch_policy(dispatch_policy);
                                     // Race the serve loop against the
                                     // daemon-level shutdown broadcast.
-                                    // `Server::run` blocks in
-                                    // `read_frame.await` between
-                                    // requests; on shutdown, dropping
+                                    // `Server::run` waits on the
+                                    // socket between requests; on
+                                    // shutdown, dropping
                                     // the future drops the socket
                                     // halves, the client sees EOF, and
                                     // `wait_for_drain` returns
@@ -1156,7 +1170,7 @@ async fn async_main(
                                                 "transport=daemon-serve-many: client task observed daemon shutdown; closing connection"
                                             );
                                         }
-                                        result = server.run() => {
+                                        result = server.run(buffered_read, write) => {
                                             if let Err(e) = result {
                                                 tracing::warn!(
                                                     error = %e,
@@ -1168,7 +1182,6 @@ async fn async_main(
                                     // The connection is over: flush
                                     // this client's turns (if it had
                                     // any) and stop its scheduler.
-                                    drop(server);
                                     close_working().await;
                                     // guard drops here → counter -= 1
                                 });
@@ -1219,8 +1232,7 @@ async fn async_main(
         }
         TransportMode::Http { .. } => {
             let opts = http.ok_or_else(|| anyhow::anyhow!("HTTP options were not resolved"))?;
-            crate::mcp::transport::http::serve(opts, http_session_factory, shutdown_signal())
-                .await?;
+            crate::mcp::transport::http::serve(opts, http_sessions, shutdown_signal()).await?;
         }
     }
 

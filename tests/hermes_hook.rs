@@ -117,7 +117,7 @@ fn start_serve_at(data: &Path, addr: SocketAddr) -> Server {
 fn seed(addr: SocketAddr) {
     let (sid, _) = post(
         addr,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
         None,
     );
     let sid = sid.unwrap();
@@ -153,7 +153,7 @@ fn seed(addr: SocketAddr) {
 fn open_session(addr: SocketAddr) -> String {
     let (sid, _) = post(
         addr,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
         None,
     );
     let sid = sid.unwrap();
@@ -1241,7 +1241,7 @@ fn hook_speaks_stdio_through_mneme_client() {
         .unwrap();
     let mut stdin = client.stdin.take().unwrap();
     for m in [
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "recall_recent",

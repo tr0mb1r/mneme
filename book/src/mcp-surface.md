@@ -1,6 +1,9 @@
 # MCP surface
 
-The mneme MCP server speaks MCP `2025-06-18` and advertises 13 tools,
+The mneme MCP server negotiates any MCP revision from `2024-11-05`
+through `2026-07-28` (the protocol layer is the official Rust SDK,
+`rmcp`; over HTTP, 2026-07-28 clients are served statelessly, without
+`initialize` or a session) and advertises 13 tools,
 5 resources, and 2 resource templates. Two interchangeable entry points serve the same
 surface against the same data dir: `mneme daemon` + `mneme client`
 (v1.1 default — one warm process, many clients) and `mneme run` (single-

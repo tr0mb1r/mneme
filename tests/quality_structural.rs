@@ -408,7 +408,7 @@ async fn working_turns_are_isolated_across_http_sessions() {
     const TOKEN: &str = "structural-token";
     let h = Arc::new(Harness::new());
     h.seed().await;
-    let app = router(
+    let (app, _tracker) = router(
         &HttpOptions {
             bind: "127.0.0.1:0".parse().unwrap(),
             token: TokenSource::Static(TOKEN.into()),
@@ -416,7 +416,7 @@ async fn working_turns_are_isolated_across_http_sessions() {
             max_sessions: 8,
             session_idle_ttl: DEFAULT_SESSION_IDLE_TTL,
         },
-        h.http_session_factory(),
+        h.http_sessions(),
     );
 
     // POST one JSON-RPC message; returns (status, session header, body).
