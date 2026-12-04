@@ -411,7 +411,7 @@ mod tests {
         let (r, _tmp) = fresh_registry();
         let templates: Vec<_> = r.list_templates().iter().map(|t| t.uri_template).collect();
         assert!(
-            templates.contains(&"mneme://context{?q,scope,limit,kinds,exclude_kinds}"),
+            templates.contains(&context::URI_TEMPLATE),
             "templates were {templates:?}"
         );
     }
@@ -465,6 +465,6 @@ mod tests {
             templates.contains(&"mneme://session/{id}"),
             "got {templates:?}"
         );
-        assert!(templates.contains(&"mneme://context{?q,scope,limit,kinds,exclude_kinds}"));
+        assert!(templates.contains(&context::URI_TEMPLATE));
     }
 }

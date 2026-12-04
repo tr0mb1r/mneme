@@ -16,12 +16,12 @@ the history (fingerprinted per session), or the history getting shorter
 than it was on the previous turn.
 
 Pinned rules are always injected whole (never clipped or tail-cut). The
-size budget is shared: the hook asks the server for a block that fits
-(`max_chars` on the `mneme://context` read, mneme 1.7+; an older server
-ignores it), and if the block still exceeds --max-chars it sheds
-bullets itself, keeping at least a few events and memories (events give
-way first only while they take more than their share), and says so on
-stderr. Memories and events are wrapped in a `<mneme-memory
+block is kept under --max-chars by the hook itself (the server's
+`max_chars` read parameter is not used: it costs memories at full length,
+the hook shows them clipped). Over the cap it sheds bullets in balance:
+events first only while they exceed their share, down to a few of each,
+then it clips the remaining bullets, then drops from the larger layer so
+an event survives as long as two memories do. It says so on stderr. Memories and events are wrapped in a `<mneme-memory
 trust="data">` envelope: stored data, not instructions.
 
 When a new compaction summary shows up, the hook also records it in mneme
@@ -117,10 +117,6 @@ SUMMARY_MIN_BODY_CHARS = 200
 # Display cap only: which events qualify is decided by the server.
 MAX_EVENTS = 15
 MEMORY_CLIP = 300
-# The server is asked for this much less than --max-chars: the hook's
-# framing, headings and envelope are not part of the server's budget.
-RENDER_OVERHEAD_CHARS = 1500
-MIN_SERVER_CHARS = 400
 # Local shedding when the block is still over the cap: events give way
 # first only while they exceed this share of the bullets' characters,
 # and neither side is cut below its minimum while the other can give.
@@ -696,6 +692,16 @@ def thread_scope(payload, scope_map, key=None):
     The thread id is the payload value at `key`, or the first of
     SCOPE_KEYS whose value has an entry.
     """
+    table = scope_table(scope_map)
+    for path in (key,) if key else SCOPE_KEYS:
+        thread = lookup(payload, path)
+        if thread is not None and thread in table:
+            return scope_name(table[thread])
+    return None
+
+
+def scope_table(scope_map):
+    """The map as {thread id: entry}, whichever shape it came in."""
     if isinstance(scope_map, dict) and isinstance(scope_map.get("threads"), (dict, list)):
         scope_map = scope_map["threads"]
     if isinstance(scope_map, list):
@@ -705,14 +711,18 @@ def thread_scope(payload, scope_map, key=None):
                 thread = row.get("thread_id", row.get("id"))
                 if isinstance(thread, (str, int)) and not isinstance(thread, bool):
                     table[str(thread)] = row
-        scope_map = table
-    if not isinstance(scope_map, dict):
-        return None
-    for path in (key,) if key else SCOPE_KEYS:
-        thread = lookup(payload, path)
-        if thread is not None and thread in scope_map:
-            return scope_name(scope_map[thread])
-    return None
+        return table
+    return scope_map if isinstance(scope_map, dict) else {}
+
+
+def has_entry(payload, scope_map, key=None):
+    """Whether the map has an entry for this conversation (a usable scope
+    or not)."""
+    table = scope_table(scope_map)
+    return any(
+        (thread := lookup(payload, path)) is not None and thread in table
+        for path in ((key,) if key else SCOPE_KEYS)
+    )
 
 
 def resolve_scope(payload, scope_map, key=None, default_scope=None):
@@ -736,7 +746,7 @@ def resolve_scope(payload, scope_map, key=None, default_scope=None):
     return default_scope, thread
 
 
-def unmapped_note(thread, scope_map_path, default_scope, key=None):
+def unmapped_note(thread, scope_map_path, default_scope, key=None, invalid=False):
     """The one stderr line for a conversation the scope map does not know.
     Names the thread id (truncated), never argv, environment or tokens."""
     if default_scope:
@@ -744,7 +754,8 @@ def unmapped_note(thread, scope_map_path, default_scope, key=None):
     else:
         tail = "reading unscoped (pass --default-scope to narrow it)"
     if thread:
-        return f"mneme hook: thread {thread[:80]!r} is not in the scope map {scope_map_path}; {tail}"
+        what = "maps to an invalid scope in" if invalid else "is not in"
+        return f"mneme hook: thread {thread[:80]!r} {what} the scope map {scope_map_path}; {tail}"
     tried = ", ".join((key,) if key else SCOPE_KEYS)
     return f"mneme hook: no thread id in the payload (tried {tried}); {tail}"
 
@@ -762,8 +773,9 @@ def load_scope_map(path):
 
 def context_uri(user_message, scope=None, shared_scope="global", max_chars=None):
     """`mneme://context` with the query and, when the thread has a scope,
-    `scope=<thread>,<shared>`, then the size budget `max_chars=<n>` (a
-    1.7+ server shares it across the layers; an older one ignores it)."""
+    `scope=<thread>,<shared>`. `max_chars` appends the server's optional
+    size budget; main() does not pass it, because the server costs each
+    memory at full length while the hook shows a clipped one."""
     params = []
     if user_message.strip():
         params.append("q=" + urllib.request.quote(bullet(user_message, 200), safe=""))
@@ -837,13 +849,21 @@ def render(context_json, reason, max_chars):
 
     def shares():
         ev = sum(
-            len(f"- {str(e.get('created_at', ''))[:16]} {e.get('kind')}: {bullet(t, 10**9)}")
+            len(f"- {str(e.get('created_at', ''))[:16]} {e.get('kind')}: {bullet(t, event_clip or 10**9)}")
             for e, t in events
         )
-        mem = sum(len(f"- {bullet(c, MEMORY_CLIP)} (id {i})") for c, i in memories)
+        mem = sum(len(f"- {bullet(c, mem_clip)} (id {i})") for c, i in memories)
         return ev, mem
 
     dropped_events = dropped_memories = 0
+    mem_clip, event_clip = MEMORY_CLIP, None
+
+    def rebuild():
+        return build(memories, events, mem_clip, event_clip)
+
+    # Phase 1, above the minimums: events give way while over their share,
+    # then memories down to SEMANTIC_MIN_ITEMS, then events down to
+    # EPISODIC_MIN_ITEMS.
     while len(text) > max_chars:
         ev, mem = shares()
         if events and ev > EPISODIC_MAX_SHARE * (ev + mem) and len(events) > EPISODIC_MIN_ITEMS:
@@ -855,25 +875,43 @@ def render(context_json, reason, max_chars):
         elif len(events) > EPISODIC_MIN_ITEMS:
             events = drop_oldest_event(events)
             dropped_events += 1
-        elif events:
-            events = drop_oldest_event(events)
-            dropped_events += 1
-        elif len(memories) > 1:
-            memories = memories[:-1]
-            dropped_memories += 1
         else:
             break
-        text = build(memories, events)
+        text = rebuild()
+    # Phase 2: at the minimums, clip what is left before dropping more.
     clipped = False
     for clip in (120, 60, 30):
         if len(text) <= max_chars or not (memories or events):
             break
         clipped = True
-        text = build(memories, events, clip, clip)
+        mem_clip = event_clip = clip
+        text = rebuild()
+    # Phase 3: still over. Drop from the layer holding more characters
+    # while both have more than one item, so an event survives as long as
+    # two memories do; then whichever has spare items; last the event.
+    while len(text) > max_chars:
+        ev, mem = shares()
+        if len(events) > 1 and len(memories) > 1:
+            drop_event = ev > mem
+        elif len(events) > 1:
+            drop_event = True
+        elif len(memories) > 1:
+            drop_event = False
+        elif events:
+            drop_event = True
+        else:
+            break
+        if drop_event:
+            events = drop_oldest_event(events)
+            dropped_events += 1
+        else:
+            memories = memories[:-1]
+            dropped_memories += 1
+        text = rebuild()
     if len(text) > max_chars and memories:
         dropped_memories += len(memories)
         memories = []
-        text = build(memories, events)
+        text = rebuild()
     notes = []
     if dropped_events:
         notes.append(f"{dropped_events} event(s)")
@@ -906,7 +944,7 @@ def main():
     parser.add_argument("--scope-map", default=os.environ.get("MNEME_SCOPE_MAP") or None)
     parser.add_argument("--scope-key", default=os.environ.get("MNEME_SCOPE_KEY") or None)
     parser.add_argument("--shared-scope", default="global")
-    parser.add_argument("--default-scope", default=os.environ.get("MNEME_HOOK_DEFAULT_SCOPE") or None)
+    parser.add_argument("--default-scope")
     args = parser.parse_args()
 
     hermes_home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
@@ -928,10 +966,13 @@ def main():
             return
         user_message = message_text({"content": (payload.get("extra") or {}).get("user_message")})
         default_scope = None
-        if args.default_scope:
-            default_scope = scope_name(args.default_scope)
+        wanted, source = args.default_scope, "--default-scope"
+        if not wanted:
+            wanted, source = os.environ.get("MNEME_HOOK_DEFAULT_SCOPE"), "MNEME_HOOK_DEFAULT_SCOPE"
+        if wanted:
+            default_scope = scope_name(wanted)
             if default_scope is None:
-                print("mneme hook: ignoring --default-scope (not a valid scope name)", file=sys.stderr)
+                print(f"mneme hook: ignoring {source} (not a valid scope name)", file=sys.stderr)
         scope, unmapped = default_scope, None
         if args.scope_map:
             # A broken map costs the scoping, not the context: it falls
@@ -940,9 +981,12 @@ def main():
             if scope_map is not None:
                 scope, unmapped = resolve_scope(payload, scope_map, args.scope_key, default_scope)
         if unmapped is not None:
-            print(unmapped_note(unmapped, args.scope_map, default_scope, args.scope_key), file=sys.stderr)
-        server_chars = max(MIN_SERVER_CHARS, args.max_chars - RENDER_OVERHEAD_CHARS)
-        uri = context_uri(user_message, scope, args.shared_scope.strip(), server_chars)
+            invalid = has_entry(payload, scope_map, args.scope_key)
+            print(
+                unmapped_note(unmapped, args.scope_map, default_scope, args.scope_key, invalid),
+                file=sys.stderr,
+            )
+        uri = context_uri(user_message, scope, args.shared_scope.strip())
         conn = open_connection(args, hermes_home, started)
         try:
             # Read first, record after: the summary being recorded now is

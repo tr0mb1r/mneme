@@ -22,7 +22,9 @@
 //! | `max_tokens` | Token budget for this read. Can only *lower* the configured budget, never raise it. |
 //! | `max_chars` | Same, in characters (`max(1, N/4)` tokens). With both given, the smaller wins. |
 //!
-//! Zero, negative or non-numeric budgets are ignored. The layer shares
+//! The budget is an estimate over the full content of every memory and
+//! event, so a client that shows clipped text (the Hermes hook does)
+//! should not send it. Zero, negative or non-numeric budgets are ignored. The layer shares
 //! apply to the lowered budget, so a small `max_chars` shrinks every
 //! layer instead of starving one.
 //!

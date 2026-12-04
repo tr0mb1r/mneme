@@ -1215,14 +1215,24 @@ many = {
     ],
 }
 full = hook.render(json.dumps(many), "session start", 10**6)
-cap = len(full) * 7 // 10
-text, err = stderr_of(hook.render, json.dumps(many), "session start", cap)
-assert len(text) <= cap, (len(text), cap)
+for pct in (40, 70):
+    cap = len(full) * pct // 100
+    text, err = stderr_of(hook.render, json.dumps(many), "session start", cap)
+    assert len(text) <= cap, (pct, len(text), cap)
+    assert text.count("\n- 20") >= 1, (pct, text)
+    assert text.count("(id m") >= 1, (pct, text)
+    assert "over --max-chars" in err and "shed" in err, err
+    # The oldest events are the ones dropped.
+    assert "event 9 " in text and "event 0 " not in text, text
+cap = len(full) * 70 // 100
+text, _ = stderr_of(hook.render, json.dumps(many), "session start", cap)
 assert text.count("\n- 20") >= hook.EPISODIC_MIN_ITEMS, text
-assert text.count("(id m") >= 1, text
-assert "over --max-chars" in err and "shed" in err, err
-# The oldest events are the ones dropped.
-assert "event 9 " in text and "event 0 " not in text, text
+
+# An entry that exists but names an unusable scope is not "unmapped".
+bad_map = {"42": "a,b"}
+assert hook.has_entry(p, bad_map) and not hook.has_entry(p, {"7": "x"})
+assert hook.resolve_scope(p, bad_map, None, "g") == ("g", "42")
+assert "maps to an invalid scope" in hook.unmapped_note("42", "/m.json", "g", None, True)
 
 # P7: footer wording matches the skill.
 assert "exact strings" not in hook.FOOTER and "not exact phrases" in hook.FOOTER
