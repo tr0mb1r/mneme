@@ -350,6 +350,7 @@ impl Tool for RecordEvent {
         let scope = args
             .get("scope")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| self.scope_state.current());
 
@@ -478,7 +479,11 @@ impl Tool for RecordEvent {
         if let Some(memory_id) = promoted {
             meta.insert("promoted_memory_id".into(), json!(memory_id.to_string()));
         }
-        let mut result = ToolResult::text(text);
+        let mut result = ToolResult::text(text).with_structured(json!({
+            "id": id.to_string(),
+            "scope": scope,
+            "kind": kind,
+        }));
         if !meta.is_empty() {
             result = result.with_meta(Value::Object(meta));
         }
@@ -657,6 +662,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArguments(_)));
+    }
+
+    #[tokio::test]
+    async fn blank_scope_falls_back_to_the_current_scope() {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let episodic = Arc::new(EpisodicStore::new(Arc::clone(&storage)));
+        let t = RecordEvent::new(Arc::clone(&episodic), ScopeState::new("personal"));
+        let res = t
+            .invoke(json!({"kind": "decision", "payload": {"content": "x"}, "scope": "   "}))
+            .await
+            .unwrap();
+        let s = res.structured.unwrap();
+        assert_eq!(s["scope"], "personal");
+        assert_eq!(s["kind"], "decision");
+        let events = episodic
+            .recall_recent(&RecentFilters::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(events[0].scope, "personal");
     }
 
     #[tokio::test]

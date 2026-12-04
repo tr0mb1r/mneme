@@ -372,6 +372,28 @@ fn event_scope(tool: &str, args: &Value, before: &str) -> String {
     }
 }
 
+/// `structuredContent` for a successful write: the first text block, every
+/// `_meta` key (id, advisories), the tool's own structured fields, and
+/// `current_scope` last, read after the call so a `switch_scope` shows the
+/// scope it set. Never mirrored into L3.
+fn with_generic_structured(mut result: ToolResult, scope_state: Option<&ScopeState>) -> ToolResult {
+    let mut out = serde_json::Map::new();
+    if let Some(ContentBlock::Text(t)) = result.content.first() {
+        out.insert("text".into(), json!(t));
+    }
+    if let Some(Value::Object(m)) = &result.meta {
+        out.extend(m.clone());
+    }
+    if let Some(Value::Object(s)) = result.structured.take() {
+        out.extend(s);
+    }
+    if let Some(state) = scope_state {
+        out.insert("current_scope".into(), json!(state.current()));
+    }
+    result.structured = Some(Value::Object(out));
+    result
+}
+
 /// Dispatch a `tools/call` request: extract name/args, look up the
 /// tool in the registry, invoke it, and return the appropriate
 /// JSON-RPC response. Also handles L3 event emission for both
@@ -494,6 +516,11 @@ pub async fn handle_tools_call(
                     );
                 }
             }
+            let result = if read_only {
+                result
+            } else {
+                with_generic_structured(result, scope_state)
+            };
             Response::success(id, result.to_json())
         }
         Err(ToolError::InvalidArguments(msg)) => {
@@ -1434,6 +1461,97 @@ mod tests {
         assert!(events[0].get("content").is_none(), "{}", events[0]);
         assert!(events[0].get("text").is_none(), "{}", events[0]);
         assert!(!events[0].to_string().contains(&secret));
+    }
+
+    #[tokio::test]
+    async fn writes_carry_structured_content_with_current_scope() {
+        let rig = Rig::new(SecretsMode::Reject, AutoLogToolCalls::All);
+        let r = rig
+            .ok("remember", json!({"content": "alpha", "scope": "x"}))
+            .await;
+        let s = &r["structuredContent"];
+        assert_eq!(s["id"], r["_meta"]["id"]);
+        assert_eq!(s["deduplicated"], false);
+        assert_eq!(s["scope"], "x");
+        assert_eq!(s["kind"], "fact");
+        assert_eq!(s["current_scope"], "work");
+        assert!(s["text"].as_str().unwrap().starts_with("stored memory "));
+        assert_eq!(r["content"][0]["text"], s["text"]);
+
+        let r = rig.ok("pin", json!({"content": "a rule"})).await;
+        assert_eq!(r["structuredContent"]["id"], r["_meta"]["id"]);
+        assert_eq!(r["structuredContent"]["scope"], "work");
+
+        let r = rig
+            .ok(
+                "record_event",
+                json!({"kind": "decision", "payload": {"content": "d"}}),
+            )
+            .await;
+        assert!(r["structuredContent"]["id"].is_string());
+        assert_eq!(r["structuredContent"]["kind"], "decision");
+
+        let id = r["structuredContent"]["id"].as_str().unwrap().to_owned();
+        let r = rig.ok("forget", json!({"id": id})).await;
+        assert_eq!(r["structuredContent"]["current_scope"], "work");
+    }
+
+    #[tokio::test]
+    async fn dedup_remember_reports_deduplicated_true() {
+        let rig = Rig::new(SecretsMode::Reject, AutoLogToolCalls::All);
+        let first = rig.ok("remember", json!({"content": "same fact"})).await;
+        let again = rig.ok("remember", json!({"content": "same fact"})).await;
+        let s = &again["structuredContent"];
+        assert_eq!(s["deduplicated"], true);
+        assert_eq!(s["id"], first["structuredContent"]["id"]);
+        assert_eq!(s["scope"], "work");
+    }
+
+    #[tokio::test]
+    async fn switch_scope_structured_reports_new_current_scope() {
+        let rig = Rig::new(SecretsMode::Reject, AutoLogToolCalls::All);
+        let r = rig.ok("switch_scope", json!({"scope": "elsewhere"})).await;
+        let s = &r["structuredContent"];
+        assert_eq!(s["previous_scope"], "work");
+        assert_eq!(s["scope"], "elsewhere");
+        assert_eq!(s["current_scope"], "elsewhere");
+    }
+
+    #[tokio::test]
+    async fn read_only_tools_have_no_structured_content() {
+        let rig = Rig::new(SecretsMode::Reject, AutoLogToolCalls::All);
+        rig.ok("remember", json!({"content": "findable"})).await;
+        let r = rig.ok("recall", json!({"query": "findable"})).await;
+        assert!(r.get("structuredContent").is_none(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn soft_errors_have_no_structured_content() {
+        let rig = Rig::new(SecretsMode::Reject, AutoLogToolCalls::All);
+        let resp = rig
+            .call("remember", json!({"content": format!("key {}", aws_key())}))
+            .await;
+        let result = resp.result.unwrap();
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(result.get("structuredContent").is_none(), "{result}");
+    }
+
+    #[tokio::test]
+    async fn advisories_are_mirrored_into_structured_content() {
+        let rig = Rig::new(SecretsMode::Warn, AutoLogToolCalls::All);
+        let r = rig
+            .ok("remember", json!({"content": format!("key {}", aws_key())}))
+            .await;
+        assert!(r["_meta"]["secret_advisory"].is_object());
+        assert_eq!(
+            r["structuredContent"]["secret_advisory"],
+            r["_meta"]["secret_advisory"]
+        );
+        // Never mirrored into L3.
+        for row in rig.tool_call_rows().await {
+            assert!(!row.contains("structuredContent"), "{row}");
+            assert!(!row.contains("current_scope"), "{row}");
+        }
     }
 
     #[tokio::test]

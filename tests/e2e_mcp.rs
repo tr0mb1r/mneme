@@ -176,6 +176,10 @@ async fn full_mcp_handshake_and_tool_calls() {
     let rem = client.recv().await;
     let text = rem["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("stored memory "));
+    assert_eq!(
+        rem["result"]["structuredContent"]["id"],
+        rem["result"]["_meta"]["id"]
+    );
 
     // 5. tools/call recall
     client
