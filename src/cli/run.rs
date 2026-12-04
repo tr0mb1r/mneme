@@ -29,7 +29,7 @@ use crate::memory::checkpoint_scheduler::{
 };
 use crate::memory::consolidation::ConsolidationParams;
 use crate::memory::consolidation_scheduler::{ConsolidationScheduler, SchedulerConfig};
-use crate::memory::episodic::{EpisodicStore, RecentFilters, WarmRead};
+use crate::memory::episodic::{EpisodicStore, OPEN_SESSION_KEY};
 use crate::memory::procedural::ProceduralStore;
 use crate::memory::semantic::{SemanticStore, SnapshotConfig};
 use crate::memory::working::ActiveSession;
@@ -650,7 +650,7 @@ async fn async_main(
     // mode, not a fatal condition).
     // Repair the bracket the previous process never closed (kill -9,
     // crash, power loss) before opening this one. Best effort.
-    match close_unclosed_session(&episodic, "boot").await {
+    match close_unclosed_session(storage.as_ref(), &episodic, "boot").await {
         Ok(Some(prev)) => {
             tracing::info!(session_id = %prev, "closed previous session left open by an unclean exit");
         }
@@ -676,6 +676,16 @@ async fn async_main(
         .await
     {
         tracing::warn!(error = %e, "failed to record session_start event");
+    }
+    if let Err(e) = mark_session_open(
+        storage.as_ref(),
+        &session_id,
+        &scope_state.current(),
+        &started_at,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "failed to write the open-session marker");
     }
 
     // Boxed trait objects so every stream transport hands
@@ -1262,6 +1272,8 @@ async fn async_main(
         .await
     {
         tracing::warn!(error = %e, "failed to record session_end event");
+    } else if let Err(e) = clear_session_marker(storage.as_ref()).await {
+        tracing::warn!(error = %e, "failed to clear the open-session marker");
     }
 
     tracing::info!("mneme MCP server stopped");
@@ -1413,45 +1425,31 @@ async fn shutdown_signal() {
 
 /// Write the `session_end` the previous process never wrote.
 ///
-/// Finds the newest `session_start` (by `created_at`); if no
-/// `session_end` carries its `session_id`, records an unclean
-/// `session_end` in the start row's scope and returns the repaired
-/// session id. Only the newest start is repaired. `None` when there is
-/// nothing to do.
+/// O(1): one `get` of the [`OPEN_SESSION_KEY`] marker, which each
+/// process puts next to its `session_start` and deletes after its clean
+/// `session_end`. A marker found at boot means that process died
+/// (kill -9, crash, power loss), so an unclean `session_end` is
+/// recorded in the marker's scope and the repaired session id is
+/// returned. The marker is left in place; [`mark_session_open`]
+/// overwrites it with the new session. `None` when there is no marker.
+///
+/// The first boot after an upgrade has no marker and so repairs
+/// nothing: a session left open by the pre-marker version stays open.
 pub(crate) async fn close_unclosed_session(
+    storage: &dyn Storage,
     episodic: &EpisodicStore,
     detected_by: &str,
-) -> Result<Option<String>> {
-    let filters = RecentFilters {
-        kinds: vec!["session_start".to_owned(), "session_end".to_owned()],
-        warm: WarmRead::Always,
-        ..Default::default()
-    };
-    let rows = episodic.recall_recent(&filters, 100_000).await?;
-    let session_id_of = |payload: &str| -> Option<String> {
-        serde_json::from_str::<serde_json::Value>(payload)
-            .ok()?
-            .get("session_id")?
-            .as_str()
-            .map(str::to_owned)
-    };
-    let Some(start) = rows
-        .iter()
-        .filter(|e| e.kind == "session_start")
-        .max_by_key(|e| e.created_at)
-    else {
+) -> anyhow::Result<Option<String>> {
+    let Some(raw) = storage.get(OPEN_SESSION_KEY).await? else {
         return Ok(None);
     };
-    let Some(sid) = session_id_of(&start.payload) else {
-        return Ok(None);
+    let marker: serde_json::Value = serde_json::from_slice(&raw)?;
+    let (Some(sid), Some(scope)) = (
+        marker.get("session_id").and_then(|v| v.as_str()),
+        marker.get("scope").and_then(|v| v.as_str()),
+    ) else {
+        anyhow::bail!("malformed open-session marker");
     };
-    let closed = rows
-        .iter()
-        .filter(|e| e.kind == "session_end")
-        .any(|e| session_id_of(&e.payload).as_deref() == Some(sid.as_str()));
-    if closed {
-        return Ok(None);
-    }
     let payload = serde_json::json!({
         "session_id": sid,
         "clean_shutdown": false,
@@ -1459,10 +1457,31 @@ pub(crate) async fn close_unclosed_session(
         "detected_at": chrono::Utc::now().to_rfc3339(),
         "detected_by": detected_by,
     });
-    episodic
-        .record_json("session_end", &start.scope, &payload)
+    episodic.record_json("session_end", scope, &payload).await?;
+    Ok(Some(sid.to_owned()))
+}
+
+/// Record this process's open session in the [`OPEN_SESSION_KEY`] marker.
+pub(crate) async fn mark_session_open(
+    storage: &dyn Storage,
+    session_id: &str,
+    scope: &str,
+    started_at: &str,
+) -> anyhow::Result<()> {
+    let marker = serde_json::json!({
+        "session_id": session_id,
+        "scope": scope,
+        "started_at": started_at,
+    });
+    storage
+        .put(OPEN_SESSION_KEY, &serde_json::to_vec(&marker)?)
         .await?;
-    Ok(Some(sid))
+    Ok(())
+}
+
+/// Drop the marker after a clean `session_end`.
+pub(crate) async fn clear_session_marker(storage: &dyn Storage) -> anyhow::Result<()> {
+    Ok(storage.delete(OPEN_SESSION_KEY).await?)
 }
 
 #[cfg(test)]
@@ -1747,10 +1766,13 @@ mod tests {
 #[cfg(test)]
 mod session_bracket_tests {
     use super::*;
+    use crate::memory::episodic::{RecentFilters, WarmRead};
     use crate::storage::memory_impl::MemoryStorage;
 
-    fn store() -> EpisodicStore {
-        EpisodicStore::new(MemoryStorage::new())
+    fn fixture() -> (Arc<dyn Storage>, EpisodicStore) {
+        let storage: Arc<dyn Storage> = MemoryStorage::new();
+        let store = EpisodicStore::new(Arc::clone(&storage));
+        (storage, store)
     }
 
     async fn ends(store: &EpisodicStore) -> Vec<crate::memory::episodic::EpisodicEvent> {
@@ -1768,16 +1790,14 @@ mod session_bracket_tests {
     }
 
     #[tokio::test]
-    async fn open_start_is_closed_in_its_scope() {
-        let s = store();
-        s.record_json(
-            "session_start",
-            "proj",
-            &serde_json::json!({"session_id": "a"}),
-        )
-        .await
-        .unwrap();
-        let closed = close_unclosed_session(&s, "boot").await.unwrap();
+    async fn marker_present_is_closed_in_its_scope() {
+        let (st, s) = fixture();
+        mark_session_open(st.as_ref(), "a", "proj", "t0")
+            .await
+            .unwrap();
+        let closed = close_unclosed_session(st.as_ref(), &s, "boot")
+            .await
+            .unwrap();
         assert_eq!(closed.as_deref(), Some("a"));
         let e = ends(&s).await;
         assert_eq!(e.len(), 1);
@@ -1792,67 +1812,56 @@ mod session_bracket_tests {
     }
 
     #[tokio::test]
-    async fn balanced_pair_is_a_no_op() {
-        let s = store();
-        s.record_json(
-            "session_start",
-            "p",
-            &serde_json::json!({"session_id": "a"}),
-        )
-        .await
-        .unwrap();
-        s.record_json("session_end", "p", &serde_json::json!({"session_id": "a"}))
-            .await
-            .unwrap();
-        assert_eq!(close_unclosed_session(&s, "boot").await.unwrap(), None);
-        assert_eq!(ends(&s).await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn second_call_is_a_no_op() {
-        let s = store();
-        s.record_json(
-            "session_start",
-            "p",
-            &serde_json::json!({"session_id": "a"}),
-        )
-        .await
-        .unwrap();
-        assert!(close_unclosed_session(&s, "boot").await.unwrap().is_some());
-        assert_eq!(close_unclosed_session(&s, "boot").await.unwrap(), None);
-        assert_eq!(ends(&s).await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn empty_store_returns_none() {
+    async fn no_marker_is_a_no_op() {
+        let (st, s) = fixture();
         assert_eq!(
-            close_unclosed_session(&store(), "boot").await.unwrap(),
+            close_unclosed_session(st.as_ref(), &s, "boot")
+                .await
+                .unwrap(),
             None
         );
+        assert!(ends(&s).await.is_empty());
     }
 
     #[tokio::test]
-    async fn only_the_newest_open_start_is_closed() {
-        let s = store();
-        s.record_json(
-            "session_start",
-            "p",
-            &serde_json::json!({"session_id": "old"}),
-        )
-        .await
-        .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        s.record_json(
-            "session_start",
-            "q",
-            &serde_json::json!({"session_id": "new"}),
-        )
-        .await
-        .unwrap();
-        let closed = close_unclosed_session(&s, "boot").await.unwrap();
-        assert_eq!(closed.as_deref(), Some("new"));
+    async fn boot_after_clean_shutdown_is_a_no_op() {
+        let (st, s) = fixture();
+        mark_session_open(st.as_ref(), "a", "p", "t0")
+            .await
+            .unwrap();
+        clear_session_marker(st.as_ref()).await.unwrap();
+        assert_eq!(
+            close_unclosed_session(st.as_ref(), &s, "boot")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(ends(&s).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_crashes_in_a_row_are_each_closed() {
+        let (st, s) = fixture();
+        // Boot 1 crashes.
+        mark_session_open(st.as_ref(), "one", "p", "t1")
+            .await
+            .unwrap();
+        // Boot 2 repairs it, opens its own session, then crashes too.
+        let c = close_unclosed_session(st.as_ref(), &s, "boot")
+            .await
+            .unwrap();
+        assert_eq!(c.as_deref(), Some("one"));
+        mark_session_open(st.as_ref(), "two", "q", "t2")
+            .await
+            .unwrap();
+        // Boot 3 repairs the second.
+        let c = close_unclosed_session(st.as_ref(), &s, "boot")
+            .await
+            .unwrap();
+        assert_eq!(c.as_deref(), Some("two"));
         let e = ends(&s).await;
-        assert_eq!(e.len(), 1);
-        assert_eq!(e[0].scope, "q");
+        assert_eq!(e.len(), 2);
+        assert!(e.iter().any(|x| x.scope == "p"));
+        assert!(e.iter().any(|x| x.scope == "q"));
     }
 }

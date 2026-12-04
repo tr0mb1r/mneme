@@ -102,6 +102,13 @@ pub const EPI_KEY_PREFIX: &[u8] = b"epi:";
 /// tiers; reads merge results from both prefixes.
 pub const WARM_KEY_PREFIX: &[u8] = b"wepi:";
 
+/// Single-row marker for the session the running process has open:
+/// JSON `{session_id, scope, started_at}`. Written next to
+/// `session_start`, deleted after a clean `session_end`; a leftover one
+/// at boot means the previous process died. Deliberately outside the
+/// `epi:` / `wepi:` prefixes so event scans never see it.
+pub const OPEN_SESSION_KEY: &[u8] = b"episodic_meta:open_session";
+
 /// Which tier a row was read from. Surfaced on `recall_recent` and
 /// `export` rows so a caller can tell an aged-out event from a current
 /// one. The store itself only ever returns `Hot` and `Warm`; `Cold`
