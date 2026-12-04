@@ -410,7 +410,8 @@ async fn auto_context_folds_in_remembered_memories() {
         "session template missing: {listed:?}"
     );
     assert!(
-        listed.contains(&"mneme://context{?q,scope,limit,kinds,exclude_kinds}"),
+        listed
+            .contains(&"mneme://context{?q,scope,limit,kinds,exclude_kinds,max_tokens,max_chars}"),
         "context template missing: {listed:?}"
     );
 

@@ -902,7 +902,9 @@ mod tests {
             .map(|t| t["uriTemplate"].as_str().unwrap())
             .collect();
         assert!(
-            uris.contains(&"mneme://context{?q,scope,limit,kinds,exclude_kinds}"),
+            uris.contains(
+                &"mneme://context{?q,scope,limit,kinds,exclude_kinds,max_tokens,max_chars}"
+            ),
             "got {uris:?}"
         );
         // Templates carry `uriTemplate`, never `uri` — a client keying

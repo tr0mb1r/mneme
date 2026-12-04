@@ -100,7 +100,7 @@ struct TemplateEntry {
     /// `true` when this handler already appears in `resources/list`
     /// under a fixed URI, so listing it again would duplicate the
     /// entry. `mneme://context` is both a fixed resource and a
-    /// template (`mneme://context{?q,scope,limit,kinds,exclude_kinds}`);
+    /// template (`mneme://context{?q,scope,limit,kinds,exclude_kinds,max_tokens,max_chars}`);
     /// `mneme://session/{id}` is template-only.
     also_fixed: bool,
 }

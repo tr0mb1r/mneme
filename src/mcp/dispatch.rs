@@ -378,14 +378,15 @@ fn event_scope(tool: &str, args: &Value, before: &str) -> String {
 /// scope it set. Never mirrored into L3.
 fn with_generic_structured(mut result: ToolResult, scope_state: Option<&ScopeState>) -> ToolResult {
     let mut out = serde_json::Map::new();
-    if let Some(ContentBlock::Text(t)) = result.content.first() {
-        out.insert("text".into(), json!(t));
-    }
     if let Some(Value::Object(m)) = &result.meta {
         out.extend(m.clone());
     }
     if let Some(Value::Object(s)) = result.structured.take() {
         out.extend(s);
+    }
+    // After the merges, so no `_meta` or tool key can replace the reply text.
+    if let Some(ContentBlock::Text(t)) = result.content.first() {
+        out.insert("text".into(), json!(t));
     }
     if let Some(state) = scope_state {
         out.insert("current_scope".into(), json!(state.current()));
