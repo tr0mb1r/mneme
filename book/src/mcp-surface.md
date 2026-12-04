@@ -7,7 +7,7 @@ through `2026-07-28` (the protocol layer is the official Rust SDK,
 5 resources, and 2 resource templates. Two interchangeable entry points serve the same
 surface against the same data dir: `mneme daemon` + `mneme client`
 (v1.1 default — one warm process, many clients) and `mneme run` (single-
-host stdio fallback). See [CLI surface](./cli.md#two-mcp-server-modes-daemon-vs-run)
+host stdio fallback). See [CLI surface](./cli.md#mcp-server-modes-daemon-run-serve)
 for the choice; this page is the canonical inventory of what either
 serves.
 

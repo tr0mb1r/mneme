@@ -708,7 +708,7 @@ just stopped.
 
 ## 11. See also
 
-- [`docs/CLAUDE_CODE_SETUP.md`](CLAUDE_CODE_SETUP.md) — getting mneme
+- [Claude Code setup](https://tr0mb1r.github.io/mneme/claude-code-setup.html) — getting mneme
   wired into Claude Code, plus the patterns that make it pay off.
 - The crate-level rustdoc (`cargo doc --open`) — `MnemeError`, the
   three trait seams (`Storage` / `Embedder` / `VectorIndex`), and

@@ -98,7 +98,7 @@ Most users want **user scope**. Skip to step 3a.
 > what `mneme init claude-code` writes; swap in `run` if you want
 > the single-host shape. Full decision narrative + diagrams +
 > what each subcommand does (and doesn't) live in
-> [CLI surface § Two MCP server modes](../book/src/cli.md#two-mcp-server-modes-daemon-vs-run).
+> [CLI surface § Two MCP server modes](https://tr0mb1r.github.io/mneme/cli.html#mcp-server-modes-daemon-run-serve).
 >
 > | Mode | What's in `mcpServers.mneme.args` | Best for |
 > |---|---|---|

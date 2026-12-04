@@ -1,6 +1,7 @@
 # v1.7 release notes
 
-> **Status: unreleased.** Previous: v1.6.0.
+> **Status: v1.7.0 shipped 2026-12-04.**
+> Previous: v1.6.0 (2026-11-15).
 
 v1.7.0 is **the Hermes-feedback release**. It answers a written review from
 a deployment where Hermes Agent has used mneme as its main long-term
@@ -8,7 +9,8 @@ memory for two months (401 memories, 12 pins, about 1,800 timeline
 events). Most of the findings were about the server's own bookkeeping:
 about 70% of the timeline was auto-logged `tool_call` rows, filed in the wrong
 scope. The rest were about the Hermes hook and `mneme init hermes
---upgrade`.
+--upgrade`. Separately, the MCP protocol layer moved to the official Rust
+SDK, `rmcp` 3.12, which adds protocol revision `2026-07-28`.
 
 This is a **minor** bump per [Versioning](./versioning.md): new behaviour
 and config keys, one default that changed (listed first). No migration
@@ -43,6 +45,11 @@ runs; `schema_version` stays 1.
 - **Compaction summaries use `payload.content`** (was `payload.text`),
   with tags and the thread scope, so queries on `payload.text` need
   updating.
+- **`initialize` must carry `capabilities` and `clientInfo`**, as the MCP
+  spec requires. Over HTTP an incomplete one gets a -32602 naming the
+  missing fields. See [MCP protocol layer](#mcp-protocol-layer).
+- **`initialize` echoes the client's revision** when it is one mneme
+  supports, instead of always answering `2025-06-18`.
 
 ## From the Hermes deployment feedback
 
@@ -151,6 +158,38 @@ events. The URI template is now
   `current_scope`, and editing pins with `update`.
 
 Details: [Setting up with Hermes Agent](./hermes-setup.md).
+
+## MCP protocol layer
+
+mneme's hand-written protocol code (stdio framing, the `initialize`
+lifecycle, the Streamable HTTP session table) is replaced by the official
+Rust SDK, [`rmcp`](https://crates.io/crates/rmcp) 3.12. Tools, resources
+and per-session state are unchanged; a thin adapter routes `rmcp`'s
+requests to the same handlers.
+
+- **Version negotiation per spec.** `initialize` echoes any supported
+  revision (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`) and
+  otherwise answers with the newest one that has a handshake.
+- **MCP `2026-07-28`.** `server/discover`, and stateless requests
+  (per-request `_meta`, no `initialize`, no `Mcp-Session-Id`) on stdio and
+  HTTP. Stateless HTTP requests share the process-wide working session;
+  `switch_scope` is refused there because there is no session to hold the
+  change, so pass `scope` on each call.
+- **Roots.** A client that declares the `roots` capability is asked
+  `roots/list` after `initialized`, so `[scopes] derive_from_roots` works
+  with hosts that follow the spec, not only those that put roots in
+  `initialize` params.
+- **HTTP keeps its contract:** bearer auth, the Origin allow-list, the
+  16 MiB body cap, the session cap (503), 404 for unknown sessions, 405 on
+  `GET`, 204 on `DELETE`. Replies are still `application/json`.
+
+Non-conforming input is handled differently:
+
+| Input | 1.6 | 1.7 |
+|---|---|---|
+| A stdio line that is not JSON-RPC | `-32700` reply | skipped, connection continues |
+| A request before `initialize` | `-32002` | `-32602` (missing `2026-07-28` request metadata), connection stays open |
+| `initialize` without `capabilities` or `clientInfo` | accepted | rejected (`-32602` over HTTP, naming the fields) |
 
 ## Upgrading
 

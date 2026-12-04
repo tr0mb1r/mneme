@@ -52,10 +52,11 @@ pub enum Command {
         /// (writes ~/.mneme/, schema migration, default config).
         #[arg(value_enum)]
         agent: Option<crate::init::agents::Agent>,
-        /// Re-run the install, overwriting mneme-owned files. Same
-        /// effect as plain install today (per §4.6 the install is
-        /// the upgrade); the flag exists so a future behaviour
-        /// split is easy to land.
+        /// Re-run the install: same effect as a plain install (per
+        /// §4.6 the install is the upgrade). mneme-owned files are
+        /// rewritten; for hermes, local flags and the timeout on the
+        /// hook command in config.yaml are kept (see --keep-command
+        /// and --keep-wrapper).
         #[arg(long, conflicts_with_all = ["uninstall", "show"])]
         upgrade: bool,
         /// Reverse the install: remove every artifact mneme created.

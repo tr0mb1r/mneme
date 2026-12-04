@@ -4,13 +4,13 @@ Thanks for your interest. This document is short on purpose.
 
 ## Before you start
 
-1. Read [`docs/MEMORY_LAYERS.md`](docs/MEMORY_LAYERS.md) for a per-layer
+1. Read [Memory layers](https://tr0mb1r.github.io/mneme/memory-layers.html) for a per-layer
    walkthrough — what each layer holds, where it lives on disk, and what
    schedules move data between tiers.
-2. Read [`book/src/roadmap.md`](book/src/roadmap.md) for what is
+2. Read [Roadmap](https://tr0mb1r.github.io/mneme/roadmap.html) for what is
    deliberately *not* built yet. It's the canonical list; if you're
    picking up work, start there rather than grepping for `TODO`.
-3. Skim [`docs/CLAUDE_CODE_SETUP.md`](docs/CLAUDE_CODE_SETUP.md) for the
+3. Skim [Claude Code setup](https://tr0mb1r.github.io/mneme/claude-code-setup.html) for the
    end-user setup flow; understanding the install/configure path keeps
    reviewer-focused changes from breaking it.
 
@@ -110,7 +110,7 @@ shape:
 
 - A short paragraph at the top of the version section that says what
   the release is *for* and what bump-level it is per
-  [`book/src/versioning.md`](book/src/versioning.md).
+  [Versioning](https://tr0mb1r.github.io/mneme/versioning.html).
 - Sections grouped by Keep-a-Changelog convention (`Added`, `Changed`,
   `Deprecated`, `Removed`, `Fixed`, `Security`) plus optional
   `Architecture decisions`, `Documentation`, `Tests`.

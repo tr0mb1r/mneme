@@ -93,11 +93,19 @@ annotations and titles on every tool — see
 v1.4 adds a **Streamable HTTP transport** (`mneme serve`, or
 `[http] enabled` on the daemon) so agents in other containers can
 connect, a `Dockerfile`, and **`mneme init hermes`** for Hermes Agent
-(local `mneme client` or remote `--url`). Unreleased: a **secret guard**
+(local `mneme client` or remote `--url`). v1.5 adds a **secret guard**
 on writes (`[guardrails] secrets`), exact-duplicate short-circuiting in
-`remember`, `record_event` requiring a payload, consolidation status in
-`stats`, and Hermes hook fixes (pins injected whole, compaction summaries
-recorded as events); see [`CHANGELOG.md`](CHANGELOG.md).
+`remember`, `record_event` requiring a payload, and consolidation status
+in `stats`. v1.6 is the **recall-quality release**: `recall` can search
+recorded events, auto-context is reworked, memories gain `updated_at`,
+archiving, relations and provenance, and `mneme eval` measures recall
+quality. v1.7 answers a Hermes deployment review: auto-logged rows are
+filed under the call's scope, hold ids rather than text by default and
+can expire (`[consolidation] auto_kinds_ttl_days`); `update` edits pinned
+rules in place; writes return `structuredContent`; and the protocol layer
+moves to `rmcp`, adding MCP `2026-07-28` — see
+[`book/src/release-notes-v1_7.md`](book/src/release-notes-v1_7.md) and
+[`CHANGELOG.md`](CHANGELOG.md).
 Optional Claude Code lifecycle hooks
 (`SessionStart`/`PreCompact`/`Stop`) are documented in
 [`docs/CLAUDE_CODE_SETUP.md`](docs/CLAUDE_CODE_SETUP.md) §7 with

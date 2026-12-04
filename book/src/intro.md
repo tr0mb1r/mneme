@@ -23,12 +23,24 @@ work that the agent would otherwise forget.**
 
 ## Status
 
-**v1.5.0 shipped 2026-10-12** — hardening from day-to-day use as an
-agent's long-term memory: credential-shaped writes are refused by
-default (`[guardrails] secrets`), every tool rejects undeclared
-arguments, `record_event` needs a real payload, exact duplicates are
-short-circuited, `stats` explains what consolidation is waiting for,
-and the Hermes hook injects pinned rules whole (see the
+**v1.7.0 shipped 2026-12-04** — the Hermes-feedback release: auto-logged
+`tool_call` rows are filed under the call's scope and hold ids rather than
+text by default, can expire after `[consolidation] auto_kinds_ttl_days`,
+and no longer show up in `list_scopes`; `update` edits a pinned rule in
+place; write replies carry `structuredContent`; `mneme init hermes
+--upgrade` keeps local hook flags. The protocol layer is now the official
+Rust SDK, `rmcp`, adding MCP `2026-07-28` (see the
+[v1.7 release notes](./release-notes-v1_7.md)).
+
+**v1.6.0** (2026-11-15) was the recall-quality release: `recall` can
+search recorded events, auto-context was reworked, memories gained
+`updated_at`, archiving, relations and provenance, and `mneme eval`
+measures recall quality (see the [v1.6 release notes](./release-notes-v1_6.md)).
+
+**v1.5.0** (2026-10-12) hardened mneme for day-to-day use:
+credential-shaped writes are refused by default (`[guardrails] secrets`),
+every tool rejects undeclared arguments, `record_event` needs a real
+payload, and exact duplicates are short-circuited (see the
 [v1.5 release notes](./release-notes-v1_5.md)).
 
 **v1.4** (2026-10-04 / 2026-10-05) made mneme a network service:
